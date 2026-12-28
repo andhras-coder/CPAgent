@@ -1,0 +1,29 @@
+x-customers: &customers
+  CP_CUSTOMER_MODE: "1"
+  CP_CUSTOMER_PRIVATE_UPLOADS: ${CP_CUSTOMER_PRIVATE_UPLOADS:-0}
+  CP_YOUTUBE_CLIENT_ID: ${CP_YOUTUBE_CLIENT_ID:?Set the Google OAuth web client ID}
+  CP_YOUTUBE_CLIENT_SECRET: ${CP_YOUTUBE_CLIENT_SECRET:?Set the Google OAuth web client secret}
+  CP_YOUTUBE_TOKEN_KEY: ${CP_YOUTUBE_TOKEN_KEY:?Set a persistent Fernet key}
+
+services:
+  api:
+    build:
+      target: youtube-api
+    environment:
+      <<: *customers
+      CP_ORIGIN: ${CP_CUSTOMER_ORIGIN:?Set the public HTTPS origin}
+    ports: !override
+      - "127.0.0.1:8002:8000"
+    volumes: !override
+      - customer-data:/data
+  worker:
+    build:
+      target: youtube-worker
+    network_mode: bridge
+    environment:
+      <<: *customers
+    volumes:
+      - customer-data:/data
+
+volumes:
+  customer-data:

@@ -4,7 +4,7 @@ import "./style.css";
 
 type Job = { id: string; status: string; error: string | null; video_id: string | null; created: number };
 type Detail = Job & { events: { at: number; status: string }[] };
-type Draft = { title: string; description: string; chapters_reason: string; caption_issue?: string | null; live_eligible?: boolean };
+type Draft = { title: string; description: string; chapters_reason: string; caption_issue?: string | null; live_eligible?: boolean; can_retry_telugu?: boolean };
 type Session = { mode: string; youtube: "mock" | "private-test"; youtube_channel: { channel_id: string; title: string } | null };
 const terminal = new Set(["COMPLETED", "EXPIRED", "CANCELLED", "FAILED_PERMANENT"]);
 
@@ -37,6 +37,7 @@ const label = (status: string) => status.toLowerCase().replaceAll("_", " ");
 function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [checking, setChecking] = useState(true);
+  const [googleSignIn, setGoogleSignIn] = useState(false);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [selected, setSelected] = useState("");
   const [detail, setDetail] = useState<Detail | null>(null);
@@ -53,7 +54,10 @@ function App() {
   const report = (failure: unknown) => setError(failure instanceof Error ? failure.message : "Request failed.");
 
   useEffect(() => {
-    api<Session>("/me").then(setSession).catch(() => {}).finally(() => setChecking(false));
+    Promise.all([
+      api<Session>("/me").then(setSession).catch(() => {}),
+      api<{ google: boolean }>("/auth/config").then(config => setGoogleSignIn(config.google)),
+    ]).catch(() => setError("Could not load sign-in settings.")).finally(() => setChecking(false));
   }, []);
 
   useEffect(() => {
@@ -151,6 +155,7 @@ function App() {
         made_for_kids: fields.get("kids") === "yes", altered_content: fields.get("altered") === "yes",
         license: fields.get("license"), notify_subscribers: fields.get("notify") === "yes", visibility: "private",
         live_private: live,
+        channel_id: live ? session?.youtube_channel?.channel_id : null,
       });
       setJobs(await api<Job[]>("/jobs"));
     });
@@ -204,9 +209,13 @@ function App() {
     })}>Sign out</button>}</header>
     {error && <p className="error" role="alert">{error}</p>}
     {checking ? <p>Checking session…</p> : !session ? <section className="signin">
-      <h1>Owner sign-in</h1>
-      <form onSubmit={signIn}><label>Local access key<input name="key" type="password" required /></label>
-        <button disabled={busy}>Sign in</button></form>
+      <h1>{googleSignIn ? "Sign in to CreatorPilot" : "Owner sign-in"}</h1>
+      {googleSignIn ? <button disabled={busy} onClick={() => void action(async () => {
+        const result = await api<{ url: string }>("/auth/google", "POST");
+        window.location.assign(result.url);
+      })}>Continue with Google</button> :
+        <form onSubmit={signIn}><label>Local access key<input name="key" type="password" required /></label>
+          <button disabled={busy}>Sign in</button></form>}
     </section> : <>
       <div className="intro"><h1>Video workspace</h1>
         <p>{session.mode === "mock" ? "Synthetic captions and simulated YouTube actions." :
@@ -259,6 +268,10 @@ function App() {
           </video>}
           {draft.caption_issue ? <p role="status">{draft.caption_issue} You can supply both SRT tracks manually.</p> :
             <p><a href={"/api/jobs/" + current.id + "/preview/te.srt"} lang="te">తెలుగు</a> · <a href={"/api/jobs/" + current.id + "/preview/en.srt"}>English captions</a></p>}
+          {draft.can_retry_telugu && <button className="outline" disabled={busy} onClick={() => void action(async () => {
+            const queued = await api<Job>("/jobs/" + current.id + "/retry-telugu", "POST");
+            setJobs(previous => previous.map(job => job.id === queued.id ? queued : job));
+          })}>Retry with Telugu</button>}
           {captionEditor ? <form onSubmit={saveCaptions}>
             <label>English SRT<textarea required rows={5} value={captions.en}
               onChange={event => setCaptions({ ...captions, en: event.target.value })} /></label>

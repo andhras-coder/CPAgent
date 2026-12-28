@@ -1,6 +1,10 @@
 x-runtime: &runtime
   build: .
   init: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
   volumes:
     - creatorpilot-data:/data
 

@@ -43,3 +43,18 @@ CREATE TABLE IF NOT EXISTS youtube_attempts (
     started INTEGER NOT NULL,
     PRIMARY KEY (channel_id, digest)
 );
+CREATE TABLE IF NOT EXISTS customers (
+    id TEXT PRIMARY KEY,
+    created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS customer_sessions (
+    digest TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS customer_youtube (
+    customer_id TEXT PRIMARY KEY REFERENCES customers(id) ON DELETE CASCADE,
+    channel_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    secret BLOB NOT NULL
+);

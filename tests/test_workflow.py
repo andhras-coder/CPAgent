@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import api, state, worker
+from backend import api, auth, state, worker
 
 ORIGIN = {"Origin": "http://127.0.0.1:8000"}
 POLICY = {
@@ -25,15 +25,15 @@ POLICY = {
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(state, "ROOT", tmp_path)
     monkeypatch.setattr(state, "MODE", "mock")
-    monkeypatch.setattr(api, "OWNER_KEY", "owner-test-key-" * 3)
-    api.sessions.clear()
+    monkeypatch.setattr(auth, "OWNER_KEY", "owner-test-key-" * 3)
+    auth.sessions.clear()
     with TestClient(api.app) as browser:
         yield browser
-    api.sessions.clear()
+    auth.sessions.clear()
 
 
 def login(client):
-    assert client.post("/api/auth/login", headers=ORIGIN, json={"key": api.OWNER_KEY}).status_code == 200
+    assert client.post("/api/auth/login", headers=ORIGIN, json={"key": auth.OWNER_KEY}).status_code == 200
 
 
 def new_job(client, source):
@@ -89,7 +89,7 @@ def test_durable_workflow(client):
 
 def test_owner_origin_and_single_job(client):
     assert client.get("/api/jobs").status_code == 401
-    assert client.post("/api/auth/login", json={"key": api.OWNER_KEY}).status_code == 403
+    assert client.post("/api/auth/login", json={"key": auth.OWNER_KEY}).status_code == 403
     login(client)
     path = new_job(client, b"123")
     response = client.post("/api/jobs/upload-intent", headers=ORIGIN,

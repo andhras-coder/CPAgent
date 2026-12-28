@@ -3,12 +3,14 @@
 !requirements.txt
 !requirements-media.txt
 !backend/
-!backend/**
-backend/**/__pycache__/
+!backend/*.py
+!backend/*.sql
 !frontend/
 !frontend/package.json
 !frontend/package-lock.json
 !frontend/index.html
 !frontend/tsconfig.json
 !frontend/src/
-!frontend/src/**
+!frontend/src/*.ts
+!frontend/src/*.tsx
+!frontend/src/*.css

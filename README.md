@@ -48,6 +48,8 @@ From PowerShell, run `powershell -NoProfile -ExecutionPolicy Bypass -File script
 
 Review includes the source video, thumbnail, and editable SRT tracks. If automatic captions fail, enter both tracks and validate them before approval. For the optional authorized live private test, see [YouTube setup](docs/OAUTH.md).
 
+For the separate customer profile with Google sign-in and per-customer YouTube connections, see the [customer pilot setup](docs/CUSTOMER_PILOT.md).
+
 The configured intake cap is 45,000,000 bytes with one active job. Offline media validation allows H.264/AAC MP4, up to 600 seconds, 1280×720 or portrait equivalent, and 60 fps. The mock worker checks byte integrity and uses fixture output regardless of media duration. Preview assets are removed on successful simulation. Cancellation and expired drafts are cleaned when the worker is running. Keep your source recording outside the staging folder.
 
 ## Verification
@@ -66,3 +68,4 @@ The browser smoke test uses installed Chrome in headless mode. Set CP_BROWSER_CH
 - [OAuth prerequisites](docs/OAUTH.md)
 - [Benchmarks](docs/BENCHMARKS.md)
 - [Progress](docs/PROGRESS.md)
+- [Security practices and repository handoff](docs/SECURITY.md)

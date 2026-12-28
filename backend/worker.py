@@ -57,6 +57,8 @@ def prepare(row, folder):
             media.write_captions(folder, tracks, duration)
         except media.MediaError as exc:
             issue = str(exc)
+    if issue:
+        draft = media.draft_metadata([], duration)
     draft.update(duration=duration, caption_issue=issue)
     patch(job_id, "AWAITING_APPROVAL", lease=None, metadata=json.dumps(draft, ensure_ascii=False))
 
@@ -73,15 +75,16 @@ def cleanup(row, folder, outcome, error=None):
 
 def private_youtube_test(row, folder, consent):
     source = folder / "original.mp4"
-    channel_id = youtube.configured_channel()
+    customer = row["customer_id"]
+    channel_id = consent["channel_id"]
     digest = row["digest"]
-    if (not youtube.enabled() or not digest or digest != youtube.authorized_digest()
-            or consent["channel_id"] != channel_id or consent["digest"] != digest
+    if (not youtube.accepts_source(digest)
+            or (not s.CUSTOMERS and channel_id != youtube.configured_channel()) or consent["digest"] != digest
             or consent["notify_subscribers"] or not source.is_file()
             or source.stat().st_size != row["size"] or s.source_hash(source) != digest):
         raise youtube.YouTubeError("The private test authorization no longer matches this file and channel.")
-    with youtube.google_client(youtube.access_token()) as client:
-        youtube.verify_channel(client)
+    with youtube.google_client(youtube.access_token(customer, channel_id)) as client:
+        youtube.verify_channel(client, channel_id)
         with s.database() as db:
             now = s.now()
             daily, monthly = db.execute(
@@ -97,7 +100,7 @@ def private_youtube_test(row, folder, consent):
         session = youtube.video_session(client, row["size"], consent)
         video_id = youtube.upload_video(client, session, source, row["size"])
         patch(row["id"], "VERIFYING_ASSETS", video_id=video_id)
-        youtube.verify_video(client, video_id)
+        youtube.verify_video(client, video_id, channel_id)
         youtube.upload_assets(client, video_id, folder)
 
 

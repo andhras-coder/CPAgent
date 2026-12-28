@@ -1,11 +1,35 @@
+# Local credentials and Google OAuth downloads
 .env
+.env.*
+!.env.example
+client_secret*.json
+credentials*.json
+service-account*.json
+token.json
+*.pem
+*.key
+*.p12
+
+# Local job data and media
 .venv/
 .creatorpilot/
-.creatorpilot-models/
-.creatorpilot-media-fixtures/
+.creatorpilot-*/
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.mp4
+*.wav
+*.srt
+*.vtt
+*.log
+
+# Build and tooling artifacts
 __pycache__/
+*.py[cod]
 .pytest_cache/
+.ruff_cache/
+.coverage*
 node_modules/
 dist/
 .npm-cache/
-.creatorpilot-smoke-*/

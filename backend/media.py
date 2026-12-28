@@ -221,7 +221,7 @@ def thumbnail(folder, duration, video_index=None):
                                       "scale=1280:720:force_original_aspect_ratio=decrease",
                                       "-c:v", "mjpeg", "-threads", "1", "-f", "image2pipe", "pipe:1"], 45)
             if packet:
-                with Image.open(BytesIO(packet)) as frame:
+                with Image.open(BytesIO(packet), formats=["JPEG"]) as frame:
                     candidates.append(frame.convert("RGB"))
         if not candidates:
             raise MediaError("No usable frame could be extracted")

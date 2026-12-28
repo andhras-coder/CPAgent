@@ -30,7 +30,7 @@ def configured_channel():
 
 
 def enabled():
-    return s.MODE == "local-media" and os.getenv("CP_YOUTUBE_PRIVATE_TEST") == "1"
+    return s.MODE == "local-media" and (s.CUSTOMERS or os.getenv("CP_YOUTUBE_PRIVATE_TEST") == "1")
 
 
 def cipher():
@@ -42,7 +42,8 @@ def cipher():
 def config():
     client_id = os.getenv("CP_YOUTUBE_CLIENT_ID")
     client_secret = os.getenv("CP_YOUTUBE_CLIENT_SECRET")
-    if not enabled() or not client_id or not client_secret or not CHANNEL_ID.fullmatch(configured_channel()):
+    if (not enabled() or not client_id or not client_secret
+            or (not s.CUSTOMERS and not CHANNEL_ID.fullmatch(configured_channel()))):
         raise YouTubeError("Configure the YouTube client and exact channel before connecting.")
     try:
         cipher()
@@ -55,11 +56,21 @@ def authorized_digest():
     return os.getenv("CP_YOUTUBE_TEST_SHA256", "").strip().lower()
 
 
-def authorization_url(redirect, state, verifier):
+def accepts_source(digest):
+    if not enabled() or not digest:
+        return False
+    if s.CUSTOMERS:
+        return os.getenv("CP_CUSTOMER_PRIVATE_UPLOADS") == "1"
+    return digest == authorized_digest()
+
+
+def authorization_url(redirect, state, verifier, sign_in=False):
     client = config()
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     params = {"client_id": client["client_id"], "redirect_uri": redirect, "response_type": "code",
-              "scope": SCOPE, "access_type": "offline", "prompt": "consent select_account",
+              "scope": "openid" if sign_in else SCOPE,
+              "access_type": "online" if sign_in else "offline",
+              "prompt": "select_account" if sign_in else "consent select_account",
               "state": state, "code_challenge": challenge, "code_challenge_method": "S256"}
     return "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params)
 
@@ -79,6 +90,22 @@ def request(client, method, url, operation, **kwargs):
         response.raise_for_status()
         return response.json()
     except httpx.HTTPStatusError as exc:
+        if operation == "channel check" and exc.response.status_code == 403:
+            try:
+                error = exc.response.json()["error"]
+                reasons = {item.get("reason") for key in ("errors", "details")
+                           for item in error.get(key, []) if isinstance(item, dict)
+                           and isinstance(item.get("reason"), str)}
+            except (ValueError, KeyError, TypeError, AttributeError):
+                reasons = set()
+            if reasons & {"accessNotConfigured", "SERVICE_DISABLED"}:
+                raise YouTubeError("Enable YouTube Data API v3 in the Google Cloud project that owns the OAuth client, then reconnect.") from exc
+            if reasons & {"insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}:
+                raise YouTubeError("Google did not authorize the channel check. Reconnect and grant the requested YouTube permission.") from exc
+            if reasons & {"channelForbidden", "youtubeSignupRequired"}:
+                raise YouTubeError("Select the Google account or Brand Account that manages the intended YouTube channel, then reconnect.") from exc
+            if reasons & {"quotaExceeded", "dailyLimitExceeded", "QUOTA_EXCEEDED"}:
+                raise YouTubeError("The OAuth project's YouTube Data API quota was exceeded. Check project quota before reconnecting.") from exc
         raise YouTubeError(f"YouTube {operation} returned HTTP {exc.response.status_code}.") from exc
     except (httpx.RequestError, ValueError) as exc:
         raise YouTubeError(f"YouTube {operation} could not be verified.") from exc
@@ -90,42 +117,63 @@ def google_client(token):
     return httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=30, trust_env=False)
 
 
-def verify_channel(client):
+def verify_channel(client, expected=None):
     data = request(client, "GET", API + "channels", "channel check",
                    params={"mine": "true", "part": "id,snippet", "maxResults": 50})
     channels = data.get("items", [])
-    if len(channels) != 1 or channels[0]["id"] != configured_channel() or data.get("nextPageToken"):
+    if (len(channels) != 1 or data.get("nextPageToken")
+            or not CHANNEL_ID.fullmatch(channels[0].get("id", ""))
+            or (expected is not None and channels[0]["id"] != expected)):
         raise YouTubeError("Google authorized a different or ambiguous YouTube channel.")
     return channels[0]
 
 
-def connect(code, redirect, verifier):
-    tokens = token_request({"grant_type": "authorization_code", "code": code,
-                            "redirect_uri": redirect, "code_verifier": verifier})
+def exchange(code, redirect, verifier):
+    return token_request({"grant_type": "authorization_code", "code": code,
+                          "redirect_uri": redirect, "code_verifier": verifier})
+
+
+def google_subject(code, redirect, verifier):
+    tokens = exchange(code, redirect, verifier)
+    with google_client(tokens.get("access_token")) as client:
+        profile = request(client, "GET", "https://openidconnect.googleapis.com/v1/userinfo", "identity check")
+    subject = profile.get("sub")
+    if not isinstance(subject, str) or not subject or len(subject) > 255:
+        raise YouTubeError("Google did not return a usable account identity.")
+    return "google:" + subject
+
+
+def connect(code, redirect, verifier, customer=s.LOCAL_OWNER):
+    tokens = exchange(code, redirect, verifier)
     if not tokens.get("refresh_token") or SCOPE not in tokens.get("scope", "").split():
         raise YouTubeError("Google did not grant the offline YouTube permission required.")
     with google_client(tokens.get("access_token")) as client:
-        channel = verify_channel(client)
+        channel = verify_channel(client, None if s.CUSTOMERS else configured_channel())
     with s.database() as db:
-        db.execute("INSERT OR REPLACE INTO youtube_connection VALUES (1, ?, ?, ?)",
-                   (channel["id"], channel["snippet"]["title"][:200],
-                    cipher().encrypt(tokens["refresh_token"].encode())))
+        values = (channel["id"], channel["snippet"]["title"][:200],
+                  cipher().encrypt(tokens["refresh_token"].encode()))
+        if s.CUSTOMERS:
+            db.execute("INSERT OR REPLACE INTO customer_youtube VALUES (?, ?, ?, ?)", (customer, *values))
+        else:
+            db.execute("INSERT OR REPLACE INTO youtube_connection VALUES (1, ?, ?, ?)", values)
 
 
-def get_connection(db):
+def get_connection(db, customer=s.LOCAL_OWNER):
     if not enabled():
         return None
-    return db.execute("SELECT channel_id, title FROM youtube_connection WHERE singleton = 1 "
+    if s.CUSTOMERS:
+        return db.execute("SELECT channel_id, title, secret FROM customer_youtube WHERE customer_id = ?",
+                          (customer,)).fetchone()
+    return db.execute("SELECT channel_id, title, secret FROM youtube_connection WHERE singleton = 1 "
                       "AND channel_id = ?", (configured_channel(),)).fetchone()
 
 
-def access_token():
+def access_token(customer=s.LOCAL_OWNER, channel_id=None):
     from cryptography.fernet import InvalidToken
 
     with s.database() as db:
-        row = db.execute("SELECT secret FROM youtube_connection WHERE singleton = 1 AND channel_id = ?",
-                         (configured_channel(),)).fetchone()
-    if not row:
+        row = get_connection(db, customer)
+    if not row or (channel_id and row["channel_id"] != channel_id):
         raise YouTubeError("Connect the configured YouTube channel first.")
     try:
         refresh = cipher().decrypt(row["secret"]).decode()
@@ -209,12 +257,12 @@ def multipart(client, operation, metadata, content_type, payload):
                    headers={"Content-Type": f"multipart/related; boundary={boundary}"}, content=body)
 
 
-def verify_video(client, video_id):
+def verify_video(client, video_id, channel_id):
     for _ in range(18):
         results = request(client, "GET", API + "videos", "video verification",
                           params={"id": video_id, "part": "snippet,status,processingDetails"})
         for video in results.get("items", []):
-            if video["snippet"]["channelId"] != configured_channel() or video["status"]["privacyStatus"] != "private":
+            if video["snippet"]["channelId"] != channel_id or video["status"]["privacyStatus"] != "private":
                 raise YouTubeError("YouTube returned an unexpected channel or visibility. Check Studio.")
             processing = video.get("processingDetails", {}).get("processingStatus")
             if processing == "succeeded" or video["status"].get("uploadStatus") == "processed":
