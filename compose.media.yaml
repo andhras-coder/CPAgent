@@ -1,0 +1,25 @@
+services:
+  api:
+    environment:
+      CP_MODE: local-media
+      CP_ORIGIN: http://127.0.0.1:8001
+    ports: !override
+      - "127.0.0.1:8001:8000"
+  worker:
+    network_mode: none
+    build:
+      context: .
+      target: media
+    environment:
+      CP_MODE: local-media
+      CP_WHISPER_MODEL: /models/whisper-base
+      CP_TELUGU_MODEL: /models/whisper-telugu
+      CP_TRANSLATION_MODEL: /models/paar-en-te
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - type: bind
+        source: ./.creatorpilot-models
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false

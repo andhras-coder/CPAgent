@@ -1,0 +1,253 @@
+"""Owner-authorized private YouTube testing through the official HTTPS APIs."""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import time
+from urllib.parse import urlencode, urlsplit
+
+import httpx
+
+from . import state as s
+
+SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
+API = "https://www.googleapis.com/youtube/v3/"
+UPLOAD = "https://www.googleapis.com/upload/youtube/v3/"
+OAUTH_TOKEN = "https://oauth2.googleapis.com/token"
+CHANNEL_ID = re.compile(r"UC[A-Za-z0-9_-]{22}")
+VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+
+
+class YouTubeError(Exception):
+    pass
+
+
+def configured_channel():
+    return os.getenv("CP_YOUTUBE_CHANNEL", "")
+
+
+def enabled():
+    return s.MODE == "local-media" and os.getenv("CP_YOUTUBE_PRIVATE_TEST") == "1"
+
+
+def cipher():
+    from cryptography.fernet import Fernet
+
+    return Fernet(os.environ["CP_YOUTUBE_TOKEN_KEY"].encode())
+
+
+def config():
+    client_id = os.getenv("CP_YOUTUBE_CLIENT_ID")
+    client_secret = os.getenv("CP_YOUTUBE_CLIENT_SECRET")
+    if not enabled() or not client_id or not client_secret or not CHANNEL_ID.fullmatch(configured_channel()):
+        raise YouTubeError("Configure the YouTube client and exact channel before connecting.")
+    try:
+        cipher()
+    except (KeyError, ValueError, ImportError) as exc:
+        raise YouTubeError("Configure a valid YouTube token encryption key.") from exc
+    return {"client_id": client_id, "client_secret": client_secret}
+
+
+def authorized_digest():
+    return os.getenv("CP_YOUTUBE_TEST_SHA256", "").strip().lower()
+
+
+def authorization_url(redirect, state, verifier):
+    client = config()
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    params = {"client_id": client["client_id"], "redirect_uri": redirect, "response_type": "code",
+              "scope": SCOPE, "access_type": "offline", "prompt": "consent select_account",
+              "state": state, "code_challenge": challenge, "code_challenge_method": "S256"}
+    return "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params)
+
+
+def token_request(data):
+    try:
+        response = httpx.post(OAUTH_TOKEN, data={**config(), **data}, timeout=20, trust_env=False)
+        response.raise_for_status()
+        return response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise YouTubeError("Google authorization failed. Check the client settings or reconnect the channel.") from exc
+
+
+def request(client, method, url, operation, **kwargs):
+    try:
+        response = client.request(method, url, **kwargs)
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPStatusError as exc:
+        raise YouTubeError(f"YouTube {operation} returned HTTP {exc.response.status_code}.") from exc
+    except (httpx.RequestError, ValueError) as exc:
+        raise YouTubeError(f"YouTube {operation} could not be verified.") from exc
+
+
+def google_client(token):
+    if not isinstance(token, str) or not token:
+        raise YouTubeError("Google returned no access token.")
+    return httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=30, trust_env=False)
+
+
+def verify_channel(client):
+    data = request(client, "GET", API + "channels", "channel check",
+                   params={"mine": "true", "part": "id,snippet", "maxResults": 50})
+    channels = data.get("items", [])
+    if len(channels) != 1 or channels[0]["id"] != configured_channel() or data.get("nextPageToken"):
+        raise YouTubeError("Google authorized a different or ambiguous YouTube channel.")
+    return channels[0]
+
+
+def connect(code, redirect, verifier):
+    tokens = token_request({"grant_type": "authorization_code", "code": code,
+                            "redirect_uri": redirect, "code_verifier": verifier})
+    if not tokens.get("refresh_token") or SCOPE not in tokens.get("scope", "").split():
+        raise YouTubeError("Google did not grant the offline YouTube permission required.")
+    with google_client(tokens.get("access_token")) as client:
+        channel = verify_channel(client)
+    with s.database() as db:
+        db.execute("INSERT OR REPLACE INTO youtube_connection VALUES (1, ?, ?, ?)",
+                   (channel["id"], channel["snippet"]["title"][:200],
+                    cipher().encrypt(tokens["refresh_token"].encode())))
+
+
+def get_connection(db):
+    if not enabled():
+        return None
+    return db.execute("SELECT channel_id, title FROM youtube_connection WHERE singleton = 1 "
+                      "AND channel_id = ?", (configured_channel(),)).fetchone()
+
+
+def access_token():
+    from cryptography.fernet import InvalidToken
+
+    with s.database() as db:
+        row = db.execute("SELECT secret FROM youtube_connection WHERE singleton = 1 AND channel_id = ?",
+                         (configured_channel(),)).fetchone()
+    if not row:
+        raise YouTubeError("Connect the configured YouTube channel first.")
+    try:
+        refresh = cipher().decrypt(row["secret"]).decode()
+    except InvalidToken as exc:
+        raise YouTubeError("The saved channel credential could not be read. Reconnect YouTube.") from exc
+    return token_request({"grant_type": "refresh_token", "refresh_token": refresh}).get("access_token")
+
+
+def video_session(client, size, consent):
+    body = {
+        "snippet": {"title": consent["title"], "description": consent["description"], "categoryId": "27"},
+        "status": {"privacyStatus": "private", "selfDeclaredMadeForKids": consent["made_for_kids"],
+                   "containsSyntheticMedia": consent["altered_content"], "license": consent["license"]},
+    }
+    try:
+        response = client.post(UPLOAD + "videos",
+            params={"uploadType": "resumable", "part": "snippet,status", "notifySubscribers": "false"},
+            headers={"X-Upload-Content-Length": str(size), "X-Upload-Content-Type": "video/mp4"}, json=body)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise YouTubeError("YouTube could not open an upload session. Check Studio before retrying.") from exc
+    url = response.headers.get("location", "")
+    target = urlsplit(url)
+    if target.scheme != "https" or target.netloc not in {"www.googleapis.com", "youtube.googleapis.com"}:
+        raise YouTubeError("YouTube returned an unexpected resumable upload URL.")
+    return url
+
+
+def upload_video(client, url, source, size):
+    offset = 0
+    probe = False
+    with source.open("rb") as video:
+        for _ in range(12):
+            if probe:
+                payload, content_range = b"", f"bytes */{size}"
+            else:
+                video.seek(offset)
+                payload = video.read(8 * 1024 * 1024)
+                content_range = f"bytes {offset}-{offset + len(payload) - 1}/{size}"
+            try:
+                response = client.put(url, headers={"Content-Range": content_range,
+                                      "Content-Type": "video/mp4"}, content=payload)
+            except httpx.RequestError:
+                probe = True
+                time.sleep(2)
+                continue
+            if response.status_code in {200, 201}:
+                try:
+                    video_id = response.json()["id"]
+                except (ValueError, KeyError):
+                    break
+                if isinstance(video_id, str) and VIDEO_ID.fullmatch(video_id):
+                    return video_id
+                break
+            if response.status_code == 308:
+                confirmed = response.headers.get("range")
+                match = re.fullmatch(r"bytes=0-(\d+)", confirmed) if confirmed else None
+                offset = int(match[1]) + 1 if match else 0
+                if offset >= size or (confirmed and not match):
+                    break
+                probe = False
+                continue
+            if response.status_code in {429, 500, 502, 503, 504}:
+                probe = True
+                delay = response.headers.get("retry-after", "")
+                if delay and (not delay.isdecimal() or int(delay) > 15):
+                    break
+                time.sleep(max(2, int(delay)) if delay else 2)
+                continue
+            break
+    raise YouTubeError("Upload outcome is uncertain. Check YouTube Studio before another attempt.")
+
+
+def multipart(client, operation, metadata, content_type, payload):
+    boundary = secrets.token_hex(24)
+    head = f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode()
+    media = f"\r\n--{boundary}\r\nContent-Type: {content_type}\r\n\r\n".encode()
+    body = head + json.dumps(metadata).encode() + media + payload + f"\r\n--{boundary}--\r\n".encode()
+    return request(client, "POST", UPLOAD + operation, "caption insertion",
+                   params={"uploadType": "multipart", "part": "snippet"},
+                   headers={"Content-Type": f"multipart/related; boundary={boundary}"}, content=body)
+
+
+def verify_video(client, video_id):
+    for _ in range(18):
+        results = request(client, "GET", API + "videos", "video verification",
+                          params={"id": video_id, "part": "snippet,status,processingDetails"})
+        for video in results.get("items", []):
+            if video["snippet"]["channelId"] != configured_channel() or video["status"]["privacyStatus"] != "private":
+                raise YouTubeError("YouTube returned an unexpected channel or visibility. Check Studio.")
+            processing = video.get("processingDetails", {}).get("processingStatus")
+            if processing == "succeeded" or video["status"].get("uploadStatus") == "processed":
+                return
+            if processing in {"failed", "terminated"} or video["status"].get("uploadStatus") in {"failed", "rejected"}:
+                raise YouTubeError("YouTube rejected or failed processing the private video. Check Studio.")
+        time.sleep(5)
+    raise YouTubeError("Private YouTube processing is still pending. Check Studio.")
+
+
+def upload_assets(client, video_id, folder):
+    result = request(client, "POST", UPLOAD + "thumbnails/set", "thumbnail upload",
+                     params={"videoId": video_id, "uploadType": "media"},
+                     headers={"Content-Type": "image/jpeg"}, content=(folder / "thumbnail.jpg").read_bytes())
+    if not result.get("items"):
+        raise YouTubeError("YouTube did not confirm the thumbnail.")
+    caption_ids = set()
+    for language in ("en", "te"):
+        response = multipart(client, "captions",
+                             {"snippet": {"videoId": video_id, "language": language,
+                                          "name": "CreatorPilot " + language, "isDraft": False}},
+                             "application/octet-stream", (folder / f"{language}.srt").read_bytes())
+        if not response.get("id"):
+            raise YouTubeError("YouTube did not return a caption ID.")
+        caption_ids.add(response["id"])
+    for _ in range(12):
+        result = request(client, "GET", API + "captions", "caption verification",
+                         params={"videoId": video_id, "part": "snippet"})
+        targets = {caption["id"]: caption["snippet"]["status"] for caption in result.get("items", [])
+                   if caption["id"] in caption_ids}
+        if "failed" in targets.values():
+            raise YouTubeError("YouTube rejected a caption track. Check Studio.")
+        if targets.keys() == caption_ids and all(status == "serving" for status in targets.values()):
+            return
+        time.sleep(5)
+    raise YouTubeError("YouTube caption processing is still pending. Check Studio.")

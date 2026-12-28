@@ -1,0 +1,45 @@
+CREATE TABLE IF NOT EXISTS runtime (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    mode TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    request_key TEXT NOT NULL UNIQUE,
+    size INTEGER NOT NULL CHECK(size > 0),
+    digest TEXT,
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    lease TEXT,
+    metadata TEXT,
+    consent TEXT,
+    video_id TEXT,
+    error TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active ON jobs ((1))
+WHERE status IN ('UPLOADING','QUEUED','VALIDATING','TRANSCRIBING','TRANSLATING',
+'GENERATING_METADATA','GENERATING_THUMBNAIL','VALIDATING_OUTPUT','AWAITING_APPROVAL',
+'APPROVED','UPLOADING_PRIVATE','VERIFYING_ASSETS','CLEANUP','CLEANUP_PENDING');
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL,
+    status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS job_languages (
+    job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    language TEXT NOT NULL CHECK(language IN ('auto', 'en', 'te'))
+);
+CREATE TABLE IF NOT EXISTS youtube_connection (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    channel_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    secret BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS youtube_attempts (
+    channel_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    started INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, digest)
+);

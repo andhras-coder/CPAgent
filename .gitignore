@@ -1,0 +1,11 @@
+.env
+.venv/
+.creatorpilot/
+.creatorpilot-models/
+.creatorpilot-media-fixtures/
+__pycache__/
+.pytest_cache/
+node_modules/
+dist/
+.npm-cache/
+.creatorpilot-smoke-*/

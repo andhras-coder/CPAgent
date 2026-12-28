@@ -1,0 +1,51 @@
+import hashlib
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(os.getenv("CP_DATA", ".creatorpilot")).resolve()
+MAX_BYTES = 45_000_000
+MAX_DURATION = 600
+LIFETIME = 86_400
+MODE = os.getenv("CP_MODE", "mock")
+if MODE not in {"mock", "local-media"}:
+    raise RuntimeError("Only mock and local-media modes are implemented.")
+
+
+@contextmanager
+def database():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(ROOT / "jobs.sqlite3", timeout=10)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.executescript(Path(__file__).with_name("schema.sql").read_text())
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT OR IGNORE INTO runtime VALUES (1, ?)", (MODE,))
+        if db.execute("SELECT mode FROM runtime WHERE singleton = 1").fetchone()[0] != MODE:
+            raise RuntimeError("Use identical modes for API and worker and separate data directories per mode.")
+        yield db
+        db.commit()
+    finally:
+        db.close()
+
+
+def now():
+    return int(time.time())
+
+
+def transition(db, job_id, status, **fields):
+    invalid = fields.keys() - {"lease", "digest", "metadata", "consent", "video_id", "error"}
+    if invalid:
+        raise ValueError("Invalid job columns")
+    values = {"status": status, "updated": now(), **fields}
+    assignments = ", ".join(f"{column} = ?" for column in values)
+    db.execute(f"UPDATE jobs SET {assignments} WHERE id = ?", (*values.values(), job_id))
+    db.execute("INSERT INTO events(job_id, at, status) VALUES (?, ?, ?)", (job_id, now(), status))
+
+
+def source_hash(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()

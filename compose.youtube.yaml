@@ -1,0 +1,20 @@
+x-youtube: &youtube
+  CP_YOUTUBE_PRIVATE_TEST: "1"
+  CP_YOUTUBE_CHANNEL: ${CP_YOUTUBE_CHANNEL:?Set the exact YouTube channel ID}
+  CP_YOUTUBE_CLIENT_ID: ${CP_YOUTUBE_CLIENT_ID:?Set the Google OAuth web client ID}
+  CP_YOUTUBE_CLIENT_SECRET: ${CP_YOUTUBE_CLIENT_SECRET:?Set the Google OAuth web client secret}
+  CP_YOUTUBE_TOKEN_KEY: ${CP_YOUTUBE_TOKEN_KEY:?Set a persistent Fernet key}
+  CP_YOUTUBE_TEST_SHA256: ${CP_YOUTUBE_TEST_SHA256:-}
+
+services:
+  api:
+    build:
+      target: youtube-api
+    environment:
+      <<: *youtube
+  worker:
+    build:
+      target: youtube-worker
+    network_mode: bridge
+    environment:
+      <<: *youtube
