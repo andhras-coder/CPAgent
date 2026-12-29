@@ -3,16 +3,20 @@ import os
 import re
 import subprocess
 import textwrap
+import threading
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
-from .state import MAX_DURATION
+from . import state as s
 
 TELUGU = re.compile(r"[\u0C05-\u0C39]")
 ENGLISH = re.compile(r"[a-z]", re.I)
 TOPIC_START = re.compile(r"^(?:next\b|now\b|finally\b|moving on\b|తర్వాత|ఇప్పుడు|చివరగా)", re.I)
+CACHE_ENABLED = os.getenv("CP_MODEL_CACHE") != "0"
+_models = {}
+_model_lock = threading.Lock()
 
 
 class MediaError(ValueError):
@@ -45,8 +49,8 @@ def inspect_media(folder):
         valid = (
             "mp4" in info["format"]["format_name"].split(",")
             and video["codec_name"] == "h264" and audio["codec_name"] == "aac"
-            and 0 < short <= 720 and 0 < long <= 1280
-            and 0 < duration <= MAX_DURATION
+            and 0 < short <= min(s.MAX_WIDTH, s.MAX_HEIGHT) and 0 < long <= max(s.MAX_WIDTH, s.MAX_HEIGHT)
+            and 0 < duration <= s.MAX_DURATION
             and 0 < Fraction(video["avg_frame_rate"]) <= 60
         )
     except (ValueError, KeyError, StopIteration, ZeroDivisionError, TypeError) as exc:
@@ -63,20 +67,40 @@ def extract(folder, arguments, timeout):
     ], folder, timeout)
 
 
+def cached(key, factory):
+    """Load a model once per worker process instead of once per job."""
+    if not CACHE_ENABLED:
+        return factory()
+    with _model_lock:
+        model = _models.get(key)
+        if model is None:
+            model = factory()
+            _models[key] = model
+    return model
+
+
+def whisper_model(path):
+    def build():
+        from faster_whisper import WhisperModel
+
+        return WhisperModel(str(path), device="cpu", compute_type="int8", cpu_threads=2,
+                            local_files_only=True)
+
+    return cached(("whisper", str(path)), build)
+
+
 def transcribe(folder, audio_index, language=None):
-    from faster_whisper import WhisperModel, decode_audio
+    from faster_whisper import decode_audio
 
     extract(folder, ["-map", f"0:{audio_index}", "-af", "aresample=async=1:first_pts=0",
                      "-ac", "1", "-ar", "16000",
-                     "-t", str(MAX_DURATION), "audio.wav"], 120)
+                     "-t", str(s.MAX_DURATION), "audio.wav"], 120)
     model_path = model_directory("CP_WHISPER_MODEL", ("model.bin", "tokenizer.json"))
-    model = WhisperModel(str(model_path), device="cpu", compute_type="int8", cpu_threads=2,
-                         local_files_only=True)
+    model = whisper_model(model_path)
     recognizer = model
     if language == "te" and os.getenv("CP_TELUGU_MODEL"):
         telugu_path = model_directory("CP_TELUGU_MODEL", ("model.bin", "tokenizer.json"))
-        recognizer = WhisperModel(str(telugu_path), device="cpu", compute_type="int8", cpu_threads=2,
-                                  local_files_only=True)
+        recognizer = whisper_model(telugu_path)
     audio = decode_audio(str(folder / "audio.wav"), sampling_rate=16000)
     segments, info = recognizer.transcribe(audio, language=language, multilingual=language is None,
                                       vad_filter=True, vad_parameters={"threshold": 0.35},
@@ -107,8 +131,11 @@ def translate(rows, whisper, audio):
 
     model_path = model_directory("CP_TRANSLATION_MODEL", ("model.bin", "source.spm",
                                                          "shared_vocabulary.json"))
-    tokenizer = sentencepiece.SentencePieceProcessor(model_file=str(model_path / "source.spm"))
-    model = ctranslate2.Translator(str(model_path), device="cpu", compute_type="int8", intra_threads=2)
+    tokenizer = cached(("spm", str(model_path)),
+                       lambda: sentencepiece.SentencePieceProcessor(model_file=str(model_path / "source.spm")))
+    model = cached(("ct2", str(model_path)),
+                   lambda: ctranslate2.Translator(str(model_path), device="cpu", compute_type="int8",
+                                                  intra_threads=2))
     tracks = {"te": [], "en": []}
     for start, end, text in rows:
         if TELUGU.search(text):
