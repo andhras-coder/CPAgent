@@ -19,10 +19,15 @@ UPLOAD = "https://www.googleapis.com/upload/youtube/v3/"
 OAUTH_TOKEN = "https://oauth2.googleapis.com/token"
 CHANNEL_ID = re.compile(r"UC[A-Za-z0-9_-]{22}")
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 
 
 class YouTubeError(Exception):
     pass
+
+
+class TransientYouTubeError(YouTubeError):
+    """A failure that a later retry can plausibly clear."""
 
 
 def configured_channel():
@@ -52,6 +57,17 @@ def config():
     return {"client_id": client_id, "client_secret": client_secret}
 
 
+def configured():
+    """True when a real Google client is present, so live uploads can be offered."""
+    if not enabled():
+        return False
+    try:
+        config()
+    except YouTubeError:
+        return False
+    return True
+
+
 def authorized_digest():
     return os.getenv("CP_YOUTUBE_TEST_SHA256", "").strip().lower()
 
@@ -60,7 +76,10 @@ def accepts_source(digest):
     if not enabled() or not digest:
         return False
     if s.CUSTOMERS:
-        return os.getenv("CP_CUSTOMER_PRIVATE_UPLOADS") == "1"
+        # Customers may publish to the channel they connected. The simulation is
+        # an explicit choice in the dashboard, not the default. Setting
+        # CP_CUSTOMER_PRIVATE_UPLOADS=0 is an operator opt-out.
+        return configured() and os.getenv("CP_CUSTOMER_PRIVATE_UPLOADS") != "0"
     return digest == authorized_digest()
 
 
@@ -76,39 +95,64 @@ def authorization_url(redirect, state, verifier, sign_in=False):
 
 
 def token_request(data):
-    try:
-        response = httpx.post(OAUTH_TOKEN, data={**config(), **data}, timeout=20, trust_env=False)
-        response.raise_for_status()
-        return response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        raise YouTubeError("Google authorization failed. Check the client settings or reconnect the channel.") from exc
+    last = None
+    for attempt in range(3):
+        try:
+            response = httpx.post(OAUTH_TOKEN, data={**config(), **data}, timeout=20, trust_env=False)
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError as exc:
+            last = exc
+            if exc.response.status_code not in RETRY_STATUS or attempt == 2:
+                break
+        except (httpx.RequestError, ValueError) as exc:
+            last = exc
+            if attempt == 2:
+                break
+        time.sleep(2 + attempt * 2)
+    raise YouTubeError("Google authorization failed. Check the client settings or reconnect the channel.") from last
 
 
-def request(client, method, url, operation, **kwargs):
-    try:
-        response = client.request(method, url, **kwargs)
-        response.raise_for_status()
-        return response.json()
-    except httpx.HTTPStatusError as exc:
-        if operation == "channel check" and exc.response.status_code == 403:
-            try:
-                error = exc.response.json()["error"]
-                reasons = {item.get("reason") for key in ("errors", "details")
-                           for item in error.get(key, []) if isinstance(item, dict)
-                           and isinstance(item.get("reason"), str)}
-            except (ValueError, KeyError, TypeError, AttributeError):
-                reasons = set()
-            if reasons & {"accessNotConfigured", "SERVICE_DISABLED"}:
-                raise YouTubeError("Enable YouTube Data API v3 in the Google Cloud project that owns the OAuth client, then reconnect.") from exc
-            if reasons & {"insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}:
-                raise YouTubeError("Google did not authorize the channel check. Reconnect and grant the requested YouTube permission.") from exc
-            if reasons & {"channelForbidden", "youtubeSignupRequired"}:
-                raise YouTubeError("Select the Google account or Brand Account that manages the intended YouTube channel, then reconnect.") from exc
-            if reasons & {"quotaExceeded", "dailyLimitExceeded", "QUOTA_EXCEEDED"}:
-                raise YouTubeError("The OAuth project's YouTube Data API quota was exceeded. Check project quota before reconnecting.") from exc
-        raise YouTubeError(f"YouTube {operation} returned HTTP {exc.response.status_code}.") from exc
-    except (httpx.RequestError, ValueError) as exc:
-        raise YouTubeError(f"YouTube {operation} could not be verified.") from exc
+def request(client, method, url, operation, retries=None, **kwargs):
+    """Call a YouTube endpoint, retrying transient failures on safe requests."""
+    attempts = (2 if retries is None and method in {"GET", "HEAD"} else (retries or 0)) + 1
+    for attempt in range(attempts):
+        try:
+            response = client.request(method, url, **kwargs)
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if operation == "channel check" and status == 403:
+                try:
+                    error = exc.response.json()["error"]
+                    reasons = {item.get("reason") for key in ("errors", "details")
+                               for item in error.get(key, []) if isinstance(item, dict)
+                               and isinstance(item.get("reason"), str)}
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    reasons = set()
+                if reasons & {"accessNotConfigured", "SERVICE_DISABLED"}:
+                    raise YouTubeError("Enable YouTube Data API v3 in the Google Cloud project that owns the OAuth client, then reconnect.") from exc
+                if reasons & {"insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}:
+                    raise YouTubeError("Google did not authorize the channel check. Reconnect and grant the requested YouTube permission.") from exc
+                if reasons & {"channelForbidden", "youtubeSignupRequired"}:
+                    raise YouTubeError("Select the Google account or Brand Account that manages the intended YouTube channel, then reconnect.") from exc
+                if reasons & {"quotaExceeded", "dailyLimitExceeded", "QUOTA_EXCEEDED"}:
+                    raise YouTubeError("The OAuth project's YouTube Data API quota was exceeded. Check project quota before reconnecting.") from exc
+            if status in RETRY_STATUS and attempt + 1 < attempts:
+                time.sleep(min(2 + attempt * 3, 8))
+                continue
+            if status in RETRY_STATUS:
+                raise TransientYouTubeError(f"YouTube {operation} returned HTTP {status}.") from exc
+            raise YouTubeError(f"YouTube {operation} returned HTTP {status}.") from exc
+        except httpx.RequestError as exc:
+            if attempt + 1 < attempts:
+                time.sleep(min(2 + attempt * 3, 8))
+                continue
+            raise TransientYouTubeError(f"YouTube {operation} could not be verified.") from exc
+        except ValueError as exc:
+            raise YouTubeError(f"YouTube {operation} returned an unreadable response.") from exc
+    raise YouTubeError(f"YouTube {operation} could not be verified.")
 
 
 def google_client(token):
@@ -133,14 +177,15 @@ def exchange(code, redirect, verifier):
                           "redirect_uri": redirect, "code_verifier": verifier})
 
 
-def google_subject(code, redirect, verifier):
+def google_identity(code, redirect, verifier):
     tokens = exchange(code, redirect, verifier)
     with google_client(tokens.get("access_token")) as client:
         profile = request(client, "GET", "https://openidconnect.googleapis.com/v1/userinfo", "identity check")
     subject = profile.get("sub")
     if not isinstance(subject, str) or not subject or len(subject) > 255:
         raise YouTubeError("Google did not return a usable account identity.")
-    return "google:" + subject
+    return {"subject": "google:" + subject, "email": profile.get("email"),
+            "name": profile.get("name"), "verified": profile.get("email_verified") is True}
 
 
 def connect(code, redirect, verifier, customer=s.LOCAL_OWNER):
@@ -171,7 +216,7 @@ def get_connection(db, customer=s.LOCAL_OWNER):
 def access_token(customer=s.LOCAL_OWNER, channel_id=None):
     from cryptography.fernet import InvalidToken
 
-    with s.database() as db:
+    with s.database(readonly=True) as db:
         row = get_connection(db, customer)
     if not row or (channel_id and row["channel_id"] != channel_id):
         raise YouTubeError("Connect the configured YouTube channel first.")
@@ -236,7 +281,7 @@ def upload_video(client, url, source, size):
                     break
                 probe = False
                 continue
-            if response.status_code in {429, 500, 502, 503, 504}:
+            if response.status_code in RETRY_STATUS:
                 probe = True
                 delay = response.headers.get("retry-after", "")
                 if delay and (not delay.isdecimal() or int(delay) > 15):
@@ -259,8 +304,12 @@ def multipart(client, operation, metadata, content_type, payload):
 
 def verify_video(client, video_id, channel_id):
     for _ in range(18):
-        results = request(client, "GET", API + "videos", "video verification",
-                          params={"id": video_id, "part": "snippet,status,processingDetails"})
+        try:
+            results = request(client, "GET", API + "videos", "video verification",
+                              params={"id": video_id, "part": "snippet,status,processingDetails"})
+        except TransientYouTubeError:
+            time.sleep(5)
+            continue
         for video in results.get("items", []):
             if video["snippet"]["channelId"] != channel_id or video["status"]["privacyStatus"] != "private":
                 raise YouTubeError("YouTube returned an unexpected channel or visibility. Check Studio.")
@@ -289,8 +338,12 @@ def upload_assets(client, video_id, folder):
             raise YouTubeError("YouTube did not return a caption ID.")
         caption_ids.add(response["id"])
     for _ in range(12):
-        result = request(client, "GET", API + "captions", "caption verification",
-                         params={"videoId": video_id, "part": "snippet"})
+        try:
+            result = request(client, "GET", API + "captions", "caption verification",
+                             params={"videoId": video_id, "part": "snippet"})
+        except TransientYouTubeError:
+            time.sleep(5)
+            continue
         targets = {caption["id"]: caption["snippet"]["status"] for caption in result.get("items", [])
                    if caption["id"] in caption_ids}
         if "failed" in targets.values():

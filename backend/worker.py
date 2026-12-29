@@ -12,11 +12,24 @@ from uuid import uuid4
 from . import admission, media, youtube
 from . import state as s
 
+
+def _int_env(name, default, minimum=1):
+    try:
+        value = int(os.getenv(name, ""))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= minimum else default
+
+
 # One process owns local processing. Binding is released by the OS on abrupt exit.
-LOCK_PORT = 48762
+LOCK_PORT = _int_env("CP_WORKER_LOCK_PORT", 48762)
 BUSY = ("VALIDATING", "TRANSCRIBING", "TRANSLATING", "GENERATING_METADATA",
         "GENERATING_THUMBNAIL", "VALIDATING_OUTPUT", "UPLOADING_PRIVATE", "VERIFYING_ASSETS", "CLEANUP")
-MAX_ATTEMPT_SECONDS = 1800
+MAX_ATTEMPT_SECONDS = _int_env("CP_MAX_ATTEMPT_SECONDS", 1800, 60)
+# Hosted runs each job in a child process for crash isolation. Set
+# CP_HOSTED_INPROCESS=1 to run in the parent instead, which keeps the speech
+# models loaded between jobs at the cost of that isolation.
+IN_PROCESS = os.getenv("CP_HOSTED_INPROCESS") == "1"
 
 
 def patch(job_id, status, **fields):
@@ -75,6 +88,9 @@ def cleanup(row, folder, outcome, error=None):
         patch(row["id"], "CLEANUP_PENDING", lease=None, error=error or outcome)
     else:
         patch(row["id"], outcome, lease=None, error=error, metadata=None, consent=None)
+    if outcome in {"CANCELLED", "EXPIRED"}:
+        with s.database() as db:
+            admission.release(db, row["id"])
 
 
 def private_youtube_test(row, folder, consent):
@@ -106,8 +122,13 @@ def private_youtube_test(row, folder, consent):
         session = youtube.video_session(client, row["size"], consent)
         video_id = youtube.upload_video(client, session, source, row["size"])
         patch(row["id"], "VERIFYING_ASSETS", video_id=video_id)
-        youtube.verify_video(client, video_id, channel_id)
-        youtube.upload_assets(client, video_id, folder)
+        try:
+            youtube.verify_video(client, video_id, channel_id)
+            youtube.upload_assets(client, video_id, folder)
+        except youtube.YouTubeError as exc:
+            raise youtube.YouTubeError(
+                f"The video reached YouTube as private video {video_id}, but finishing it failed: {exc} "
+                "Check that video in YouTube Studio before trying again.") from exc
 
 
 def step():
@@ -185,6 +206,16 @@ def heartbeat():
         db.execute("INSERT OR REPLACE INTO worker_health VALUES (1, ?)", (s.now(),))
 
 
+def health_check():
+    """Exit 0 when this worker wrote a heartbeat recently, for container healthchecks."""
+    try:
+        with s.database(readonly=True) as db:
+            row = db.execute("SELECT checked FROM worker_health WHERE singleton = 1").fetchone()
+    except Exception:
+        return 1
+    return 0 if row and s.now() - row["checked"] <= 90 else 1
+
+
 def stop_hosted_child(child):
     try:
         os.killpg(child.pid, signal.SIGKILL)
@@ -205,7 +236,7 @@ def hosted_worker():
         recover()
         while True:
             heartbeat()
-            with s.database() as db:
+            with s.database(readonly=True) as db:
                 cutoff = s.now() - s.LIFETIME
                 pending = db.execute(
                     "SELECT status, created FROM jobs WHERE status IN ('QUEUED','APPROVED','CLEANUP_PENDING') "
@@ -219,35 +250,44 @@ def hosted_worker():
                 except admission.AdmissionError:
                     pending = None
             if pending:
-                fd = lock.fileno()
-                child = subprocess.Popen([sys.executable, "-m", "backend.worker", "--hosted-step", str(fd)],
-                                         pass_fds=(fd,), start_new_session=True)
-                budget = MAX_ATTEMPT_SECONDS
-                if pending["status"] in {"QUEUED", "APPROVED"} and pending["created"] > cutoff:
-                    budget = min(budget, max(1, pending["created"] + s.LIFETIME - s.now()))
-                deadline = time.monotonic() + budget
-                try:
-                    while child.poll() is None:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            logging.error("Hosted job exceeded its processing deadline")
+                if IN_PROCESS:
+                    try:
+                        step()
+                    except Exception:
+                        logging.exception("Hosted step failed")
+                        recover()
+                else:
+                    fd = lock.fileno()
+                    child = subprocess.Popen([sys.executable, "-m", "backend.worker", "--hosted-step", str(fd)],
+                                             pass_fds=(fd,), start_new_session=True)
+                    budget = MAX_ATTEMPT_SECONDS
+                    if pending["status"] in {"QUEUED", "APPROVED"} and pending["created"] > cutoff:
+                        budget = min(budget, max(1, pending["created"] + s.LIFETIME - s.now()))
+                    deadline = time.monotonic() + budget
+                    try:
+                        while child.poll() is None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                logging.error("Hosted job exceeded its processing deadline")
+                                stop_hosted_child(child)
+                                break
+                            try:
+                                child.wait(timeout=min(10, remaining))
+                            except subprocess.TimeoutExpired:
+                                heartbeat()
+                    finally:
+                        if child.poll() is None:
                             stop_hosted_child(child)
-                            break
-                        try:
-                            child.wait(timeout=min(10, remaining))
-                        except subprocess.TimeoutExpired:
-                            heartbeat()
-                finally:
-                    if child.poll() is None:
-                        stop_hosted_child(child)
-                if child.returncode:
-                    recover()
+                    if child.returncode:
+                        recover()
             time.sleep(2)
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    if "--health" in sys.argv:
+        raise SystemExit(health_check())
     if s.HOSTED:
         if len(sys.argv) == 3 and sys.argv[1] == "--hosted-step":
             with os.fdopen(int(sys.argv[2]), "rb") as lock:
@@ -264,9 +304,14 @@ def main():
         recover()
         if "--once" in sys.argv:
             step()
+            heartbeat()
             return
+        beat = 0
         while True:
             step()
+            if s.now() - beat >= 10:
+                heartbeat()
+                beat = s.now()
             time.sleep(1)
 
 
