@@ -1,5 +1,5 @@
 fastapi==0.135.1
 uvicorn==0.41.0
-Pillow==13.0.0
-pytest==9.0.3
+# 13.1.0 fixes GHSA-rr9w-vmjp-9cg9; the range picks the fix up on the next rebuild.
+Pillow>=13.0.0,<14
 httpx==0.28.1

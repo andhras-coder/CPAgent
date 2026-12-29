@@ -25,6 +25,12 @@ services:
   worker:
     <<: *runtime
     command: ["python", "-m", "backend.worker"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "backend.worker", "--health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
     depends_on:
       api:
         condition: service_healthy

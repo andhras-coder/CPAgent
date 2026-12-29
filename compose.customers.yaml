@@ -1,6 +1,7 @@
 x-customers: &customers
   CP_CUSTOMER_MODE: "1"
-  CP_CUSTOMER_PRIVATE_UPLOADS: ${CP_CUSTOMER_PRIVATE_UPLOADS:-0}
+  CP_CUSTOMER_PRIVATE_UPLOADS: ${CP_CUSTOMER_PRIVATE_UPLOADS:-1}
+  CP_ALLOWED_EMAILS: ${CP_ALLOWED_EMAILS:-}
   CP_YOUTUBE_CLIENT_ID: ${CP_YOUTUBE_CLIENT_ID:?Set the Google OAuth web client ID}
   CP_YOUTUBE_CLIENT_SECRET: ${CP_YOUTUBE_CLIENT_SECRET:?Set the Google OAuth web client secret}
   CP_YOUTUBE_TOKEN_KEY: ${CP_YOUTUBE_TOKEN_KEY:?Set a persistent Fernet key}
@@ -12,6 +13,7 @@ services:
     environment:
       <<: *customers
       CP_ORIGIN: ${CP_CUSTOMER_ORIGIN:?Set the public HTTPS origin}
+      CP_ALLOWED_ORIGINS: ${CP_ALLOWED_ORIGINS:-}
     ports: !override
       - "127.0.0.1:8002:8000"
     volumes: !override

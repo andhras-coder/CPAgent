@@ -1,6 +1,8 @@
 x-hosted: &hosted
   CP_HOSTED_PROFILE: "1"
   CP_LAUNCH_EVIDENCE: /run/creatorpilot/launch.json
+  CP_REQUIRE_LAUNCH_EVIDENCE: ${CP_REQUIRE_LAUNCH_EVIDENCE:-0}
+  CP_LAUNCH_EVIDENCE_TTL: ${CP_LAUNCH_EVIDENCE_TTL:-2592000}
 
 services:
   api:
@@ -9,7 +11,7 @@ services:
     restart: "on-failure:3"
     read_only: true
     tmpfs:
-      - /tmp:size=64m
+      - /tmp:size=256m
     volumes:
       - hosted-data:/data
       - type: bind
@@ -24,7 +26,7 @@ services:
     restart: "on-failure:3"
     read_only: true
     tmpfs:
-      - /tmp:size=64m
+      - /tmp:size=256m
     volumes:
       - hosted-data:/data
       - type: bind
