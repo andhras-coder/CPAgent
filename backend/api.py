@@ -18,8 +18,21 @@ from .auth import owner
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 DUPLICATE_SOURCE = "This source already has a mock video record"
+UPLOAD_BUFFER = 4 * 1024 * 1024
 uploading: set[UUID] = set()
 app.include_router(auth.router)
+
+
+def _int_env(name, default, minimum=1):
+    try:
+        value = int(os.getenv(name, ""))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= minimum else default
+
+
+INTENT_WINDOW = 3600
+INTENT_MAX = _int_env("CP_MAX_INTENTS_PER_HOUR", 20)
 
 
 @app.middleware("http")
@@ -62,6 +75,10 @@ class CaptionEdits(BaseModel):
     te: str = Field(max_length=200_000)
 
 
+class Reconcile(BaseModel):
+    confirmed_not_uploaded: StrictBool = False
+
+
 def lookup(db, job_id, customer=s.LOCAL_OWNER):
     row = db.execute("SELECT * FROM jobs WHERE id = ? AND customer_id = ?", (str(job_id), customer)).fetchone()
     if row is None:
@@ -75,15 +92,30 @@ def public_job(row):
     )}
 
 
+def check_intent_rate(db, customer):
+    recent = db.execute("SELECT COUNT(*) FROM jobs WHERE customer_id = ? AND created > ?",
+                        (customer, s.now() - INTENT_WINDOW)).fetchone()[0]
+    if recent >= INTENT_MAX:
+        raise HTTPException(429, "Too many uploads started recently. Try again later.")
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    try:
+        with s.database(readonly=True) as db:
+            db.execute("SELECT mode FROM runtime WHERE singleton = 1").fetchone()
+            row = db.execute("SELECT checked FROM worker_health WHERE singleton = 1").fetchone()
+    except (sqlite3.Error, OSError):
+        return JSONResponse({"status": "error", "database": "unavailable"}, status_code=503)
+    return {"status": "ok", "database": "ok",
+            "worker_age_seconds": (s.now() - row["checked"]) if row else None}
 
 
 @app.get("/api/limits", dependencies=[Depends(owner)])
 def limits():
     return {"max_upload_bytes": s.MAX_BYTES, "max_duration_seconds": s.MAX_DURATION,
-            "max_width": 1280, "max_height": 720, "active_jobs": 1}
+            "max_width": s.MAX_WIDTH, "max_height": s.MAX_HEIGHT, "active_jobs": 1,
+            "session_seconds": auth.SESSION_SECONDS}
 
 
 @app.post("/api/jobs/upload-intent")
@@ -97,13 +129,11 @@ def intent(body: Intent, customer: str = Depends(owner)):
             if existing["size"] != body.size or (language[0] if language else "auto") != body.speech_language:
                 raise HTTPException(409, "Request key already used")
             return public_job(existing)
+        check_intent_rate(db, customer)
         job_id = str(uuid4())
         try:
-            admission.reserve(db, job_id, customer)
             db.execute("INSERT INTO jobs(id, request_key, size, created, updated, status, customer_id)"
                        " VALUES (?, ?, ?, ?, ?, 'UPLOADING', ?)", (job_id, key, body.size, s.now(), s.now(), customer))
-        except admission.AdmissionError as exc:
-            raise HTTPException(503, str(exc)) from None
         except sqlite3.IntegrityError:
             raise HTTPException(409, "An active job already exists") from None
         db.execute("INSERT INTO job_languages VALUES (?, ?)", (job_id, body.speech_language))
@@ -113,13 +143,13 @@ def intent(body: Intent, customer: str = Depends(owner)):
 
 @app.put("/api/jobs/{job_id}/source")
 async def upload(job_id: UUID, request: Request, customer: str = Depends(owner)):
-    with s.database() as db:
+    with s.database(readonly=True) as db:
         lookup(db, job_id, customer)
     if job_id in uploading:
         raise HTTPException(409, "Source transfer is already running")
     uploading.add(job_id)
     try:
-        async with asyncio.timeout(180):
+        async with asyncio.timeout(600):
             return await receive_source(job_id, request, customer)
     except TimeoutError:
         raise HTTPException(408, "Source transfer timed out") from None
@@ -128,13 +158,14 @@ async def upload(job_id: UUID, request: Request, customer: str = Depends(owner))
 
 
 async def receive_source(job_id: UUID, request: Request, customer: str):
-    with s.database() as db:
+    with s.database(readonly=True) as db:
         job = lookup(db, job_id, customer)
         if job["status"] != "UPLOADING" or job["created"] + s.LIFETIME <= s.now():
             raise HTTPException(409, "Upload is closed")
         if request.headers.get("content-length") != str(job["size"]):
             raise HTTPException(400, "Content length must match upload intent")
-        if shutil.disk_usage(s.ROOT).free < job["size"] + 64_000_000:
+        headroom = max(64_000_000, job["size"])
+        if shutil.disk_usage(s.ROOT).free < job["size"] + headroom:
             raise HTTPException(507, "Insufficient local staging space")
     folder = s.ROOT / str(job_id)
     folder.mkdir(exist_ok=True)
@@ -142,13 +173,19 @@ async def receive_source(job_id: UUID, request: Request, customer: str):
     received = 0
     try:
         with partial.open("xb") as target:
+            buffer = bytearray()
             async for chunk in request.stream():
                 received += len(chunk)
                 if received > job["size"]:
                     raise HTTPException(413, "Upload exceeds declared size")
-                target.write(chunk)
-            target.flush()
-            os.fsync(target.fileno())
+                buffer.extend(chunk)
+                if len(buffer) >= UPLOAD_BUFFER:
+                    await asyncio.to_thread(target.write, bytes(buffer))
+                    buffer.clear()
+            if buffer:
+                await asyncio.to_thread(target.write, bytes(buffer))
+            await asyncio.to_thread(target.flush)
+            await asyncio.to_thread(os.fsync, target.fileno())
         if received != job["size"]:
             raise HTTPException(400, "Upload is incomplete")
         with s.database() as db:
@@ -185,6 +222,10 @@ def finalize(job_id: UUID, customer: str = Depends(owner)):
         if duplicate:
             s.transition(db, str(job_id), "CLEANUP_PENDING", error=DUPLICATE_SOURCE)
         else:
+            try:
+                admission.reserve(db, str(job_id), customer)
+            except admission.AdmissionError as exc:
+                raise HTTPException(503, str(exc)) from None
             s.transition(db, str(job_id), "QUEUED", digest=digest)
             return public_job(lookup(db, job_id, customer))
     raise HTTPException(409, DUPLICATE_SOURCE)
@@ -192,7 +233,7 @@ def finalize(job_id: UUID, customer: str = Depends(owner)):
 
 @app.get("/api/jobs")
 def jobs(customer: str = Depends(owner)):
-    with s.database() as db:
+    with s.database(readonly=True) as db:
         rows = db.execute("SELECT * FROM jobs WHERE customer_id = ? ORDER BY created DESC, rowid DESC LIMIT 50",
                           (customer,))
         return [public_job(row) for row in rows]
@@ -200,7 +241,7 @@ def jobs(customer: str = Depends(owner)):
 
 @app.get("/api/jobs/{job_id}")
 def job_details(job_id: UUID, customer: str = Depends(owner)):
-    with s.database() as db:
+    with s.database(readonly=True) as db:
         row = lookup(db, job_id, customer)
         events = db.execute("SELECT at, status FROM events WHERE job_id = ? ORDER BY seq", (str(job_id),))
         return {**public_job(row), "events": [dict(event) for event in events]}
@@ -208,7 +249,7 @@ def job_details(job_id: UUID, customer: str = Depends(owner)):
 
 @app.get("/api/jobs/{job_id}/preview")
 def preview(job_id: UUID, customer: str = Depends(owner)):
-    with s.database() as db:
+    with s.database(readonly=True) as db:
         row = lookup(db, job_id, customer)
         if row["status"] != "AWAITING_APPROVAL":
             raise HTTPException(409, "Review is unavailable")
@@ -233,7 +274,9 @@ def edit_captions(job_id: UUID, body: CaptionEdits, customer: str = Depends(owne
             tracks = {language: media.parse_srt(text) for language, text in body.model_dump().items()}
             duration = draft.get("duration")
             if duration is None:
-                duration = media.inspect_media(folder)[0] if s.MODE == "local-media" else 10
+                duration = max((end for track in tracks.values() for _, end, _ in track), default=0)
+            if not duration:
+                raise media.MediaError("Captions need at least one cue")
             media.write_captions(folder, tracks, duration)
         except media.MediaError as exc:
             raise HTTPException(422, str(exc)) from None
@@ -266,7 +309,7 @@ def preview_asset(job_id: UUID, asset: str, customer: str = Depends(owner)):
     if s.MODE == "local-media":
         allowed["original.mp4"] = "video/mp4"
     vtt = asset in {"en.vtt", "te.vtt"} and s.MODE == "local-media"
-    with s.database() as db:
+    with s.database(readonly=True) as db:
         row = lookup(db, job_id, customer)
         if row["status"] != "AWAITING_APPROVAL" or (not vtt and asset not in allowed):
             raise HTTPException(404, "Preview asset is unavailable")
@@ -328,7 +371,37 @@ def cancel(job_id: UUID, customer: str = Depends(owner)):
         if row["lease"] or row["status"] not in {"UPLOADING", "QUEUED", "AWAITING_APPROVAL", "APPROVED"}:
             raise HTTPException(409, "Job is past the cancellable stage")
         s.transition(db, str(job_id), "CLEANUP_PENDING", error="cancelled")
+        admission.release(db, str(job_id))
         return public_job(lookup(db, job_id, customer))
+
+
+@app.post("/api/jobs/{job_id}/reset-attempt")
+def reset_attempt(job_id: UUID, body: Reconcile, customer: str = Depends(owner)):
+    """Let a failed live upload be retried after the customer checks Studio."""
+    if not body.confirmed_not_uploaded:
+        raise HTTPException(422, "Confirm you checked YouTube Studio first")
+    with s.database() as db:
+        row = lookup(db, job_id, customer)
+        if row["status"] != "FAILED_PERMANENT":
+            raise HTTPException(409, "Only a failed job can be reset")
+        consent = json.loads(row["consent"]) if row["consent"] else {}
+        if consent.get("policy") != "youtube-private-test-v1":
+            raise HTTPException(409, "This job never started a YouTube upload")
+        db.execute("DELETE FROM youtube_attempts WHERE job_id = ?", (str(job_id),))
+    return {"cleared": True}
+
+
+@app.get("/api/admin/summary", dependencies=[Depends(auth.admin)])
+def admin_summary():
+    with s.database(readonly=True) as db:
+        customers = db.execute("SELECT id, email, name, created FROM customers "
+                               "ORDER BY created DESC LIMIT 200").fetchall()
+        counts = db.execute("SELECT status, COUNT(*) AS total FROM jobs GROUP BY status").fetchall()
+        recent = db.execute("SELECT id, customer_id, status, created, video_id FROM jobs "
+                            "ORDER BY created DESC LIMIT 100").fetchall()
+    return {"customers": [dict(row) for row in customers],
+            "job_counts": {row["status"]: row["total"] for row in counts},
+            "recent_jobs": [dict(row) for row in recent]}
 
 
 DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
