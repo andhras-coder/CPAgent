@@ -60,7 +60,8 @@ try {
   await second.getByRole("status").filter({ hasText: "approved" }).waitFor();
   await runWorker();
   await second.getByRole("status").filter({ hasText: "completed" }).waitFor();
-  assert.deepEqual(await readdir(data), ["jobs.sqlite3"]);
+  const leftover = (await readdir(data)).filter(name => !name.startsWith("jobs.sqlite3"));
+  assert.deepEqual(leftover, []);
   console.log("Browser workflow passed with verified staging cleanup.");
 } finally {
   await browser?.close();

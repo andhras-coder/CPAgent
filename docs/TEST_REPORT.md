@@ -19,3 +19,5 @@ Earlier, the multilingual model failed to produce usable Telugu text for the own
 The optional YouTube API and worker images built using placeholder configuration. No live Google authorization or YouTube upload was attempted.
 
 Reproduce with the commands in [the setup guide](../README.md). The mock fixture is intentionally plain synthetic bytes. No live data or credentials are sent to a cloud service by these tests.
+
+Re-run on 2026-12-29 after the hardening pass: 21 Python tests, the frontend type check and the production build pass. The browser smoke test was not re-run here (no Chrome available); its staging assertion now ignores the SQLite WAL sidecar files.
