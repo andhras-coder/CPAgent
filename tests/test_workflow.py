@@ -26,10 +26,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(state, "ROOT", tmp_path)
     monkeypatch.setattr(state, "MODE", "mock")
     monkeypatch.setattr(auth, "OWNER_KEY", "owner-test-key-" * 3)
-    auth.sessions.clear()
     with TestClient(api.app) as browser:
         yield browser
-    auth.sessions.clear()
 
 
 def login(client):
