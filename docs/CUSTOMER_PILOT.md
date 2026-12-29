@@ -38,6 +38,8 @@ After confirming account isolation, an operator can enable CP_CUSTOMER_PRIVATE_U
 
 ## Public launch gates
 
+The [hosted deployment profile](../deploy/README.md) adds bounded admission, process recovery, and isolated host storage. It requires a qualifying host and an operator's current spending and quota evidence.
+
 The pilot uses SQLite, one host, a serial worker, and temporary local staging. Before opening public signup, complete durable multi-worker storage and queue design, capacity and quota controls, security and privacy review, OAuth verification, and a live private test for each of two channel owners. Hosting is subject to the previously agreed spending and retention constraints. Public publishing and scheduling are pending.
 
 - [Google OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect)

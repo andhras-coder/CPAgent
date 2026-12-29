@@ -1,0 +1,38 @@
+x-hosted: &hosted
+  CP_HOSTED_PROFILE: "1"
+  CP_LAUNCH_EVIDENCE: /run/creatorpilot/launch.json
+
+services:
+  api:
+    environment:
+      <<: *hosted
+    restart: "on-failure:3"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    volumes:
+      - hosted-data:/data
+      - type: bind
+        source: ${CP_LAUNCH_EVIDENCE_DIR:?Set the local directory containing launch.json}
+        target: /run/creatorpilot
+        read_only: true
+        bind:
+          create_host_path: false
+  worker:
+    environment:
+      <<: *hosted
+    restart: "on-failure:3"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    volumes:
+      - hosted-data:/data
+      - type: bind
+        source: ${CP_LAUNCH_EVIDENCE_DIR:?Set the local directory containing launch.json}
+        target: /run/creatorpilot
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  hosted-data:

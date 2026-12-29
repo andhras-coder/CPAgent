@@ -1,18 +1,22 @@
 import json
 import logging
 import shutil
+import os
+import signal
 import socket
+import subprocess
 import sys
 import time
 from uuid import uuid4
 
-from . import media, youtube
+from . import admission, media, youtube
 from . import state as s
 
 # One process owns local processing. Binding is released by the OS on abrupt exit.
 LOCK_PORT = 48762
 BUSY = ("VALIDATING", "TRANSCRIBING", "TRANSLATING", "GENERATING_METADATA",
         "GENERATING_THUMBNAIL", "VALIDATING_OUTPUT", "UPLOADING_PRIVATE", "VERIFYING_ASSETS", "CLEANUP")
+MAX_ATTEMPT_SECONDS = 1800
 
 
 def patch(job_id, status, **fields):
@@ -74,6 +78,7 @@ def cleanup(row, folder, outcome, error=None):
 
 
 def private_youtube_test(row, folder, consent):
+    admission.require_fresh_authorization(youtube=True)
     source = folder / "original.mp4"
     customer = row["customer_id"]
     channel_id = consent["channel_id"]
@@ -85,6 +90,7 @@ def private_youtube_test(row, folder, consent):
         raise youtube.YouTubeError("The private test authorization no longer matches this file and channel.")
     with youtube.google_client(youtube.access_token(customer, channel_id)) as client:
         youtube.verify_channel(client, channel_id)
+        admission.require_fresh_authorization(youtube=True)
         with s.database() as db:
             now = s.now()
             daily, monthly = db.execute(
@@ -112,8 +118,9 @@ def step():
             "SELECT jobs.*, COALESCE(job_languages.language, 'auto') AS speech_language "
             "FROM jobs LEFT JOIN job_languages ON jobs.id = job_languages.job_id "
             "WHERE status IN ('QUEUED','APPROVED','CLEANUP_PENDING') "
-            "OR (status IN ('AWAITING_APPROVAL','UPLOADING') AND created <= ?) ORDER BY created LIMIT 1",
-            (s.now() - s.LIFETIME,),
+            "OR (status IN ('AWAITING_APPROVAL','UPLOADING') AND created <= ?) "
+            "ORDER BY CASE WHEN status = 'CLEANUP_PENDING' OR created <= ? THEN 0 ELSE 1 END, created LIMIT 1",
+            (s.now() - s.LIFETIME,) * 2,
         ).fetchone()
         if row is None:
             return False
@@ -121,6 +128,10 @@ def step():
         expired = row["created"] <= s.now() - s.LIFETIME
         stage = "CLEANUP"
         if not expired and prior in {"QUEUED", "APPROVED"}:
+            try:
+                admission.require_fresh_authorization()
+            except admission.AdmissionError:
+                return False
             stage = "VALIDATING" if prior == "QUEUED" else "UPLOADING_PRIVATE"
         s.transition(db, job_id, stage, lease=str(uuid4()))
     folder = s.ROOT / job_id
@@ -151,9 +162,9 @@ def step():
                 patch(job_id, "VERIFYING_ASSETS", video_id="mock-" + job_id)
             else:
                 raise media.MediaError("Unrecognized approval policy")
-            patch(job_id, "CLEANUP")
+            patch(job_id, "CLEANUP", error="COMPLETED")
             cleanup(row, folder, "COMPLETED")
-    except (media.MediaError, youtube.YouTubeError) as exc:
+    except (admission.AdmissionError, media.MediaError, youtube.YouTubeError) as exc:
         cleanup(row, folder, "FAILED_PERMANENT", str(exc))
     except Exception as exc:
         logging.error("Job failed with %s", type(exc).__name__)
@@ -165,12 +176,87 @@ def recover():
     with s.database() as db:
         placeholders = ", ".join("?" for _ in BUSY)
         for row in db.execute(f"SELECT * FROM jobs WHERE status IN ({placeholders})", BUSY).fetchall():
-            s.transition(db, row["id"], "CLEANUP_PENDING", lease=None, error="Worker interrupted")
+            reason = row["error"] if row["status"] == "CLEANUP" else "Worker interrupted"
+            s.transition(db, row["id"], "CLEANUP_PENDING", lease=None, error=reason)
+
+
+def heartbeat():
+    with s.database() as db:
+        db.execute("INSERT OR REPLACE INTO worker_health VALUES (1, ?)", (s.now(),))
+
+
+def stop_hosted_child(child):
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait()
+
+
+def hosted_worker():
+    import fcntl
+
+    s.ROOT.mkdir(parents=True, exist_ok=True)
+    with (s.ROOT / "worker.lock").open("a+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("A worker already owns this data volume.") from None
+        recover()
+        while True:
+            heartbeat()
+            with s.database() as db:
+                cutoff = s.now() - s.LIFETIME
+                pending = db.execute(
+                    "SELECT status, created FROM jobs WHERE status IN ('QUEUED','APPROVED','CLEANUP_PENDING') "
+                    "OR (status IN ('UPLOADING','AWAITING_APPROVAL') AND created <= ?) "
+                    "ORDER BY CASE WHEN status = 'CLEANUP_PENDING' OR created <= ? THEN 0 ELSE 1 END, created LIMIT 1",
+                    (cutoff, cutoff),
+                ).fetchone()
+            if pending and pending["created"] > cutoff and pending["status"] in {"QUEUED", "APPROVED"}:
+                try:
+                    admission.require_fresh_authorization()
+                except admission.AdmissionError:
+                    pending = None
+            if pending:
+                fd = lock.fileno()
+                child = subprocess.Popen([sys.executable, "-m", "backend.worker", "--hosted-step", str(fd)],
+                                         pass_fds=(fd,), start_new_session=True)
+                budget = MAX_ATTEMPT_SECONDS
+                if pending["status"] in {"QUEUED", "APPROVED"} and pending["created"] > cutoff:
+                    budget = min(budget, max(1, pending["created"] + s.LIFETIME - s.now()))
+                deadline = time.monotonic() + budget
+                try:
+                    while child.poll() is None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            logging.error("Hosted job exceeded its processing deadline")
+                            stop_hosted_child(child)
+                            break
+                        try:
+                            child.wait(timeout=min(10, remaining))
+                        except subprocess.TimeoutExpired:
+                            heartbeat()
+                finally:
+                    if child.poll() is None:
+                        stop_hosted_child(child)
+                if child.returncode:
+                    recover()
+            time.sleep(2)
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    if s.HOSTED:
+        if len(sys.argv) == 3 and sys.argv[1] == "--hosted-step":
+            with os.fdopen(int(sys.argv[2]), "rb") as lock:
+                if not os.path.samestat(os.fstat(lock.fileno()), (s.ROOT / "worker.lock").stat()):
+                    raise SystemExit("The hosted job must inherit the worker lock.")
+                step()
+            return
+        hosted_worker()
+        return
     with socket.socket() as lock:
         if sys.platform == "win32":
             lock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)

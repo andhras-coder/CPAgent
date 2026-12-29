@@ -201,14 +201,20 @@ function App() {
     });
   }
 
+  const workspaceDescription = session?.mode === "mock"
+    ? "Generate sample captions and simulate a private upload."
+    : session?.youtube === "private-test"
+      ? "Prepare captions and thumbnails, then review your video for a private YouTube upload."
+      : "Prepare captions and thumbnails with offline media processing.";
+
   return <main>
-    <header><a href="/" className="brand">CreatorPilot</a>{session && <button className="outline" onClick={() => void action(async () => {
+    <header><a href="/" className="brand"><span className="brand-mark" aria-hidden="true" />CreatorPilot</a>{session && <button className="outline" onClick={() => void action(async () => {
       await api("/auth/logout", "POST");
       setSession(null);
       setJobs([]);
     })}>Sign out</button>}</header>
     {error && <p className="error" role="alert">{error}</p>}
-    {checking ? <p>Checking session…</p> : !session ? <section className="signin">
+    {checking ? <p role="status">Checking session…</p> : !session ? <div className="stage signin-stage"><section className="signin">
       <h1>{googleSignIn ? "Sign in to CreatorPilot" : "Owner sign-in"}</h1>
       {googleSignIn ? <button disabled={busy} onClick={() => void action(async () => {
         const result = await api<{ url: string }>("/auth/google", "POST");
@@ -216,20 +222,24 @@ function App() {
       })}>Continue with Google</button> :
         <form onSubmit={signIn}><label>Local access key<input name="key" type="password" required /></label>
           <button disabled={busy}>Sign in</button></form>}
-    </section> : <>
-      <div className="intro"><h1>Video workspace</h1>
-        <p>{session.mode === "mock" ? "Synthetic captions and simulated YouTube actions." :
-          session.youtube === "private-test" ? "Offline media processing and authorized private YouTube tests." :
-          "Offline media processing and simulated YouTube actions."} Keep the local worker running to process jobs.</p></div>
-      {session.youtube === "private-test" && <section>
+    </section><WorkspaceIllustration /></div> : <>
+      <div className="stage intro">
+        <div className="intro-copy"><h1>Video workspace</h1><p>{workspaceDescription}</p>
+          <a className="stage-link" href="#upload-video">Go to upload <span aria-hidden="true">↓</span></a>
+        </div>
+        <WorkspaceIllustration />
+      </div>
+      {session.youtube === "private-test" && <section className="channel">
+        <div>
         <h2>YouTube channel</h2>
+        {session.youtube_channel && <p>{session.youtube_channel.title} <code>{session.youtube_channel.channel_id}</code></p>}
+        </div>
         {session.youtube_channel ? <>
-          <p>{session.youtube_channel.title} <code>{session.youtube_channel.channel_id}</code></p>
           <button className="outline" disabled={busy} onClick={disconnectYouTube}>Disconnect</button>
         </> : <button disabled={busy} onClick={connectYouTube}>Connect YouTube</button>}
       </section>}
       <div className="layout"><div>
-        <section><h2>Upload video</h2><p>MP4 · 45 MB · up to 10 minutes · 720p</p>
+        <section id="upload-video"><h2>Upload video</h2><p>MP4 · 45 MB · up to 10 minutes · 720p</p>
           <form onSubmit={upload}><label>Source video<input type="file" name="source" accept=".mp4,video/mp4" required disabled={busy || !!active} /></label>
             {session.mode === "local-media" && <label>Spoken language
               <select name="speech-language" defaultValue="auto" disabled={busy || !!active}>
@@ -299,6 +309,17 @@ function App() {
           <span>{label(job.status)}</span><small>{new Date(job.created * 1000).toLocaleString()}</small></button></li>)}</ul>}</section></aside></div>
     </>}
   </main>;
+}
+
+function WorkspaceIllustration() {
+  return <div className="workspace-art" aria-hidden="true">
+    <div className="art-grid" />
+    <div className="art-frame">
+      <div className="art-screen"><span className="art-play" /></div>
+      <div className="art-timeline"><i /><i /><i /></div>
+    </div>
+    <div className="art-captions"><span>CC</span><i /><i /></div>
+  </div>;
 }
 
 createRoot(document.getElementById("root")!).render(<App />);

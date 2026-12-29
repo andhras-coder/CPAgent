@@ -4,6 +4,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from threading import Lock
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
@@ -15,6 +16,11 @@ router = APIRouter()
 ORIGIN = os.getenv("CP_ORIGIN", "http://127.0.0.1:8000")
 OWNER_KEY = os.getenv("CP_OWNER_KEY", "")
 LOCAL_CUSTOMER_ORIGIN = ORIGIN in {"http://localhost:8002", "http://127.0.0.1:8002"}
+if s.HOSTED:
+    origin = urlsplit(ORIGIN)
+    if (origin.scheme != "https" or not origin.hostname or origin.username is not None
+            or origin.path or origin.query or origin.fragment):
+        raise RuntimeError("The hosted profile requires an exact HTTPS origin.")
 if s.CUSTOMERS and (s.MODE != "local-media" or (
         not ORIGIN.startswith("https://") and not LOCAL_CUSTOMER_ORIGIN)):
     raise RuntimeError("Customer mode requires media processing and HTTPS or the local port 8002 test origin.")

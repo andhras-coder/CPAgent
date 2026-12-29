@@ -13,7 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, StrictBool
 
-from . import auth, media, state as s, youtube
+from . import admission, auth, media, state as s, youtube
 from .auth import owner
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -99,8 +99,11 @@ def intent(body: Intent, customer: str = Depends(owner)):
             return public_job(existing)
         job_id = str(uuid4())
         try:
+            admission.reserve(db, job_id, customer)
             db.execute("INSERT INTO jobs(id, request_key, size, created, updated, status, customer_id)"
                        " VALUES (?, ?, ?, ?, ?, 'UPLOADING', ?)", (job_id, key, body.size, s.now(), s.now(), customer))
+        except admission.AdmissionError as exc:
+            raise HTTPException(503, str(exc)) from None
         except sqlite3.IntegrityError:
             raise HTTPException(409, "An active job already exists") from None
         db.execute("INSERT INTO job_languages VALUES (?, ?)", (job_id, body.speech_language))
@@ -296,6 +299,10 @@ def approve(job_id: UUID, body: Approval, customer: str = Depends(owner)):
         policy = {"policy": "local-mock-v1"}
         if body.live_private:
             channel = youtube.get_connection(db, customer)
+            try:
+                admission.require_fresh_authorization(youtube=True)
+            except admission.AdmissionError as exc:
+                raise HTTPException(503, str(exc)) from None
             if (not channel or not youtube.accepts_source(row["digest"])
                     or (s.CUSTOMERS and body.channel_id != channel["channel_id"])):
                 raise HTTPException(409, "This exact file and channel must be authorized for a private test.")
