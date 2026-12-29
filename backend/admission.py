@@ -1,4 +1,13 @@
-"""Fail-closed admission for the bounded hosted profile."""
+"""Admission control for the bounded hosted profile.
+
+Limits are per customer for the daily and monthly counters, so one customer
+cannot use up the whole service. The global slot count still bounds how much
+video sits on the staging disk at once.
+
+The launch evidence file is an optional operator safety valve. It is off by
+default because a stale file used to close intake; set CP_REQUIRE_LAUNCH_EVIDENCE=1
+to make fresh evidence mandatory before any hosted job is accepted.
+"""
 
 import json
 import os
@@ -6,11 +15,21 @@ from pathlib import Path
 
 from . import state as s
 
-MAX_ACTIVE = 4
-MAX_DAY = 1
-MAX_MONTH = 10
-MAX_EVIDENCE_SECONDS = 3600
-MAX_WORKER_AGE = 45
+
+def _int_env(name, default, minimum=1):
+    try:
+        value = int(os.getenv(name, ""))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= minimum else default
+
+
+MAX_ACTIVE = _int_env("CP_MAX_ACTIVE", 4)
+MAX_DAY = _int_env("CP_MAX_DAY", 5)
+MAX_MONTH = _int_env("CP_MAX_MONTH", 60)
+MAX_EVIDENCE_SECONDS = _int_env("CP_LAUNCH_EVIDENCE_TTL", 30 * s.LIFETIME, 60)
+REQUIRE_EVIDENCE = os.getenv("CP_REQUIRE_LAUNCH_EVIDENCE") == "1"
+MAX_WORKER_AGE = _int_env("CP_MAX_WORKER_AGE", 45)
 
 
 class AdmissionError(Exception):
@@ -18,7 +37,7 @@ class AdmissionError(Exception):
 
 
 def require_fresh_authorization(*, youtube=False):
-    if not s.HOSTED:
+    if not s.HOSTED or not REQUIRE_EVIDENCE:
         return
     now = s.now()
     evidence_path = Path(os.getenv("CP_LAUNCH_EVIDENCE", "/run/creatorpilot/launch.json"))
@@ -55,9 +74,19 @@ def reserve(db, job_id, customer):
         raise AdmissionError("The hosted processing queue is full. Try again later.")
     db.execute("DELETE FROM hosted_admissions WHERE accepted <= ?", (now - 30 * s.LIFETIME,))
     day, month = db.execute(
-        "SELECT COALESCE(SUM(accepted > ?), 0), COUNT(*) FROM hosted_admissions WHERE accepted > ?",
-        (now - s.LIFETIME, now - 30 * s.LIFETIME),
+        "SELECT COALESCE(SUM(accepted > ?), 0), COUNT(*) FROM hosted_admissions "
+        "WHERE customer_id = ? AND accepted > ?",
+        (now - s.LIFETIME, customer, now - 30 * s.LIFETIME),
     ).fetchone()
-    if day >= MAX_DAY or month >= MAX_MONTH:
-        raise AdmissionError("The hosted processing limit has been reached. Try again later.")
+    if day >= MAX_DAY:
+        raise AdmissionError("Your daily upload limit is reached. Try again tomorrow.")
+    if month >= MAX_MONTH:
+        raise AdmissionError("Your monthly upload limit is reached.")
     db.execute("INSERT INTO hosted_admissions VALUES (?, ?, ?)", (job_id, customer, now))
+
+
+def release(db, job_id):
+    """Give the admission back when a job ends without being processed."""
+    if not s.HOSTED:
+        return
+    db.execute("DELETE FROM hosted_admissions WHERE job_id = ?", (str(job_id),))

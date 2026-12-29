@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS hosted_admissions (
     accepted INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS hosted_admissions_by_time ON hosted_admissions(accepted);
+CREATE INDEX IF NOT EXISTS hosted_admissions_by_customer ON hosted_admissions(customer_id, accepted);
 CREATE TABLE IF NOT EXISTS worker_health (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     checked INTEGER NOT NULL
@@ -64,3 +65,21 @@ CREATE TABLE IF NOT EXISTS customer_youtube (
     title TEXT NOT NULL,
     secret BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS owner_sessions (
+    digest TEXT PRIMARY KEY,
+    expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    verifier TEXT NOT NULL,
+    flow TEXT NOT NULL,
+    session TEXT,
+    client TEXT,
+    expires INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS oauth_states_by_flow ON oauth_states(flow, expires);
+CREATE TABLE IF NOT EXISTS login_attempts (
+    key TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS login_attempts_by_key ON login_attempts(key, at);
