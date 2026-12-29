@@ -6,7 +6,17 @@ type Job = { id: string; status: string; error: string | null; video_id: string 
 type Detail = Job & { events: { at: number; status: string }[] };
 type Draft = { title: string; description: string; chapters_reason: string; caption_issue?: string | null; live_eligible?: boolean; can_retry_telugu?: boolean };
 type Session = { mode: string; youtube: "mock" | "private-test"; youtube_channel: { channel_id: string; title: string } | null };
+type Limits = { max_upload_bytes: number; max_duration_seconds: number; max_width: number; max_height: number };
 const terminal = new Set(["COMPLETED", "EXPIRED", "CANCELLED", "FAILED_PERMANENT"]);
+const FALLBACK_BYTES = 512_000_000;
+
+class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
 
 async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
   const response = await fetch("/api" + path, {
@@ -14,8 +24,11 @@ async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> 
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = await response.json();
-  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Check the submitted values.");
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = data && typeof data.detail === "string" ? data.detail : "Check the submitted values.";
+    throw new ApiError(detail, response.status);
+  }
   return data as T;
 }
 
@@ -39,6 +52,7 @@ function App() {
   const [checking, setChecking] = useState(true);
   const [googleSignIn, setGoogleSignIn] = useState(false);
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [limits, setLimits] = useState<Limits | null>(null);
   const [selected, setSelected] = useState("");
   const [detail, setDetail] = useState<Detail | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -50,8 +64,21 @@ function App() {
   const [progress, setProgress] = useState<number | null>(null);
   const active = jobs.find(job => !terminal.has(job.status));
   const current = jobs.find(job => job.id === selected) ?? active ?? jobs[0];
+  const maxBytes = limits?.max_upload_bytes ?? FALLBACK_BYTES;
+  const maxMinutes = Math.round((limits?.max_duration_seconds ?? 900) / 60);
+  const maxHeight = limits?.max_height ?? 1080;
 
-  const report = (failure: unknown) => setError(failure instanceof Error ? failure.message : "Request failed.");
+  const report = (failure: unknown) => {
+    if (failure instanceof ApiError && failure.status === 401) {
+      setSession(null);
+      setJobs([]);
+      setDetail(null);
+      setDraft(null);
+      setError("Your session ended. Sign in again.");
+      return;
+    }
+    setError(failure instanceof Error ? failure.message : "Request failed.");
+  };
 
   useEffect(() => {
     Promise.all([
@@ -62,6 +89,7 @@ function App() {
 
   useEffect(() => {
     if (!session) return;
+    api<Limits>("/limits").then(setLimits).catch(() => {});
     let closed = false;
     let timer: number | undefined;
     let delay = 1500;
@@ -126,8 +154,8 @@ function App() {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
     const file = fields.get("source");
-    if (!(file instanceof File) || !file.size || file.size > 45000000) {
-      setError("Choose a file between 1 byte and 45 MB.");
+    if (!(file instanceof File) || !file.size || file.size > maxBytes) {
+      setError("Choose a file between 1 byte and " + Math.round(maxBytes / 1_000_000) + " MB.");
       return;
     }
     void action(async () => {
@@ -201,6 +229,15 @@ function App() {
     });
   }
 
+  function allowRetry() {
+    if (!window.confirm("Only do this if you checked YouTube Studio and the video is not there. Allow another upload of this file?")) return;
+    void action(async () => {
+      await api("/jobs/" + current.id + "/reset-attempt", "POST", { confirmed_not_uploaded: true });
+      setError("Upload attempt cleared. Upload the same file again to retry.");
+      setJobs(await api<Job[]>("/jobs"));
+    });
+  }
+
   const workspaceDescription = session?.mode === "mock"
     ? "Generate sample captions and simulate a private upload."
     : session?.youtube === "private-test"
@@ -239,7 +276,7 @@ function App() {
         </> : <button disabled={busy} onClick={connectYouTube}>Connect YouTube</button>}
       </section>}
       <div className="layout"><div>
-        <section id="upload-video"><h2>Upload video</h2><p>MP4 · 45 MB · up to 10 minutes · 720p</p>
+        <section id="upload-video"><h2>Upload video</h2><p>MP4 · up to {Math.round(maxBytes / 1_000_000)} MB · up to {maxMinutes} minutes · {maxHeight}p</p>
           <form onSubmit={upload}><label>Source video<input type="file" name="source" accept=".mp4,video/mp4" required disabled={busy || !!active} /></label>
             {session.mode === "local-media" && <label>Spoken language
               <select name="speech-language" defaultValue="auto" disabled={busy || !!active}>
@@ -257,6 +294,9 @@ function App() {
             <p>Simulated video ID <code>{current.video_id}</code></p> :
             <p><a href={"https://studio.youtube.com/video/" + encodeURIComponent(current.video_id) + "/edit"}
               target="_blank" rel="noreferrer">Open private video in YouTube Studio</a></p>)}
+          {current.status === "FAILED_PERMANENT" && current.error !== null &&
+            (current.error.includes("YouTube") || current.error.includes("Studio")) &&
+            <button className="outline" disabled={busy} onClick={allowRetry}>I checked Studio, allow a retry</button>}
           {["UPLOADING", "QUEUED", "AWAITING_APPROVAL", "APPROVED"].includes(current.status) &&
             <button className="outline" disabled={busy} onClick={() => void action(async () => {
               await api("/jobs/" + current.id + "/cancel", "POST");
@@ -265,7 +305,7 @@ function App() {
           {detail?.id === current.id && <ol>{detail.events.map((entry, i) =>
             <li key={i}>{label(entry.status)} <small>{new Date(entry.at * 1000).toLocaleTimeString()}</small></li>)}</ol>}
         </section>}
-        {draft && current && <section><h2>{draft.live_eligible ? "Review private YouTube test" : "Review private mock upload"}</h2>
+        {draft && current && <section><h2>{draft.live_eligible ? "Review private YouTube upload" : "Review private mock upload"}</h2>
           <img className="preview" src={"/api/jobs/" + current.id + "/preview/thumbnail.jpg"} alt="Generated thumbnail" />
           {session.mode === "local-media" && <video controls preload="metadata" className="preview"
             src={"/api/jobs/" + current.id + "/preview/original.mp4"} aria-label="Source video preview">
@@ -298,10 +338,18 @@ function App() {
             {Object.entries({ kids: "Made for kids", altered: "Altered or synthetic content", notify: "Notify subscribers" }).map(([key, text]) =>
               <label key={key}>{text}<select name={key} required defaultValue=""><option value="">Choose</option><option value="yes">Yes</option><option value="no">No</option></select></label>)}
             <label>License<select name="license" required defaultValue=""><option value="">Choose</option><option value="youtube">Standard YouTube</option><option value="creativeCommon">Creative Commons</option></select></label>
-            <button disabled={busy || !!draft.caption_issue || captionEditor}>Approve simulation</button>
-            {draft.live_eligible && <button value="live" disabled={busy || !!draft.caption_issue || captionEditor}>
-              Upload privately to YouTube
-            </button>}
+            {draft.live_eligible ? (
+              <>
+                <button value="live" disabled={busy || !!draft.caption_issue || captionEditor}>
+                  Upload privately to YouTube
+                </button>
+                <button value="simulate" className="outline" disabled={busy || !!draft.caption_issue || captionEditor}>
+                  Simulate only
+                </button>
+              </>
+            ) : (
+              <button disabled={busy || !!draft.caption_issue || captionEditor}>Approve simulation</button>
+            )}
           </form>
         </section>}
       </div><aside><section><h2>Job history</h2>{jobs.length === 0 ? <p>No jobs yet.</p> :
