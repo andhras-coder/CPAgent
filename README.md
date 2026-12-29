@@ -50,12 +50,13 @@ Review includes the source video, thumbnail, and editable SRT tracks. If automat
 
 For the separate customer profile with Google sign-in and per-customer YouTube connections, see the [customer pilot setup](docs/CUSTOMER_PILOT.md).
 
-The configured intake cap is 45,000,000 bytes with one active job. Offline media validation allows H.264/AAC MP4, up to 600 seconds, 1280×720 or portrait equivalent, and 60 fps. The mock worker checks byte integrity and uses fixture output regardless of media duration. Preview assets are removed on successful simulation. Cancellation and expired drafts are cleaned when the worker is running. Keep your source recording outside the staging folder.
+The intake cap defaults to 512,000,000 bytes, 900 seconds and 1920×1080, and is set with `CP_MAX_BYTES`, `CP_MAX_DURATION`, `CP_MAX_WIDTH` and `CP_MAX_HEIGHT`. Each customer holds one active job at a time. Offline media validation allows H.264/AAC MP4 at up to 60 fps. The mock worker checks byte integrity and uses fixture output regardless of media duration. Preview assets are removed on successful simulation. Cancellation and expired drafts are cleaned when the worker is running. Keep your source recording outside the staging folder.
 
 ## Verification
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+.\venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\venv\Scripts\python.exe -m pytest -q
 npm.cmd --prefix frontend run build
 node frontend/smoke.mjs
 ```
@@ -63,6 +64,7 @@ node frontend/smoke.mjs
 The browser smoke test uses installed Chrome in headless mode. Set CP_BROWSER_CHANNEL to msedge to use installed Edge.
 
 - [API](docs/API.md)
+- [Hardening pass and open items](docs/HARDENING.md)
 - [Architecture and recovery](docs/OPERATIONS.md)
 - [Privacy and retention](docs/PRIVACY.md)
 - [OAuth prerequisites](docs/OAUTH.md)

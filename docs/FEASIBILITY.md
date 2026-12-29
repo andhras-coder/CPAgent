@@ -1,6 +1,6 @@
 # Deployment feasibility
 
-Documentation review dated 2026-12-28. Account settings and cloud measurements are pending. Deployment is blocked.
+Documentation review dated 2026-12-28. Application-side blockers were addressed on 2026-12-29 ([hardening pass](HARDENING.md)). Account settings, host choice and cloud measurements are still pending, so deployment is now a hosting decision rather than a code one.
 
 | Provider | Published constraints | Decision |
 | --- | --- | --- |

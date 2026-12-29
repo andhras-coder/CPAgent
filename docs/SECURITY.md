@@ -14,11 +14,13 @@ git diff --cached --name-only
 
 Review any changes to OAuth scopes, secrets, or Docker environment variables before releasing. Keep API access logs and proxy request logging configured so authorization callback query strings and cookies are excluded.
 
-The current Pillow release is flagged for [CVE-2026-137940](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9). CreatorPilot limits Pillow decoding to JPEG thumbnails from FFmpeg and does not use ImageMath. Upgrade when a patched compatible package becomes available.
+Pillow is pinned to `>=13.0.0,<14`. [GHSA-rr9w-vmjp-9cg9](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9) affects 13.0.0 and is fixed in 13.1.0, so the range picks the fix up on the next rebuild. CreatorPilot limits Pillow decoding to JPEG thumbnails from FFmpeg and does not use ImageMath, so the reported path is not reachable here.
 
 ## Code boundaries
 
 - FastAPI route dependencies enforce authenticated job ownership and same-origin writes.
-- The authentication router owns sign-in and OAuth callback handling. Both flows reuse the same bounded, single-use authorization state implementation.
+- Owner and customer sessions are stored as digests in SQLite and slide while in use.
+- The authentication router owns sign-in and OAuth callback handling. Both flows reuse the same bounded, single-use authorization state implementation, stored in the database so a restart keeps it.
+- Failed owner sign-ins are rate limited per client.
 - The YouTube module is the external API adapter. The worker owns job execution and state transitions. Media handling and SQL access have separate modules.
-- The pilot uses one API process, SQLite, and a serial worker. Public rollout still requires deployed account and channel verification, production storage and worker validation, quota controls, and operational security review.
+- The pilot uses one API process, SQLite in WAL mode, and a serial worker. Public rollout still requires deployed account and channel verification, production storage and worker validation, quota controls, and operational security review.

@@ -13,7 +13,7 @@ Leave the existing port 8001 redirect URI in place for the personal profile. Fro
 
 ```powershell
 $env:CP_CUSTOMER_ORIGIN = 'http://localhost:8002'
-$env:CP_CUSTOMER_PRIVATE_UPLOADS = '0'
+$env:CP_CUSTOMER_PRIVATE_UPLOADS = '1'
 docker compose --env-file .env -p creatorpilot-customers -f compose.yaml -f compose.media.yaml -f compose.customers.yaml up --build -d --wait
 ```
 
@@ -26,15 +26,15 @@ Open http://localhost:8002 and click **Continue with Google**. Use the same host
    - `/api/auth/google/callback`
    - `/api/youtube/callback`
 3. Use a separate local configuration file copied from .env.example. Set CP_CUSTOMER_ORIGIN to the exact origin without a trailing slash, CP_YOUTUBE_CLIENT_ID and CP_YOUTUBE_CLIENT_SECRET to the pilot client, and CP_YOUTUBE_TOKEN_KEY to a stable Fernet key. Compose also requires an owner key during configuration. The customer profile disables owner-key sign-in.
-4. Download the local models with scripts/download-media-models.ps1. Keep CP_CUSTOMER_PRIVATE_UPLOADS=0 for the first checks.
+4. Download the local models with scripts/download-media-models.ps1. Live uploads are on by default once the Google client is set; set CP_CUSTOMER_PRIVATE_UPLOADS=0 to keep the pilot on the simulation.
 
 ```powershell
 docker compose --env-file .env.customer -p creatorpilot-customers -f compose.yaml -f compose.media.yaml -f compose.customers.yaml up --build -d --wait
 ```
 
-Sign in as two different Google users in separate browser profiles and connect a different channel for each. Check that each user sees their own channel and job history. Confirm that following a copied job or preview link from the other browser returns 404. The worker currently processes one active job across the pilot.
+Sign in as two different Google users in separate browser profiles and connect a different channel for each. Check that each user sees their own channel and job history. Confirm that following a copied job or preview link from the other browser returns 404. Each customer holds one active job, and the worker processes one job at a time.
 
-After confirming account isolation, an operator can enable CP_CUSTOMER_PRIVATE_UPLOADS=1 for an approved pilot. Each customer reviews the processed video and explicitly approves the displayed channel. The worker checks the stored file hash and re-verifies the channel using that customer's token before sending video bytes. The existing private-test upload caps also apply to the pilot.
+Each customer reviews the processed video and explicitly approves the displayed channel. The worker checks the stored file hash and re-verifies the channel using that customer's token before sending video bytes. The existing private-test upload caps also apply to the pilot. To limit sign-in to invited accounts, set CP_ALLOWED_EMAILS to a comma-separated list of Google emails.
 
 ## Public launch gates
 

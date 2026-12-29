@@ -16,6 +16,6 @@
 | Zero additional charges | PASS locally, BLOCKED for cloud | Local tests started no cloud workload. Account-level protections across all cloud meters are unverified. |
 | Secrets handling | PASS for tested mock flow | Browser test used a generated local key and no provider credentials. Production storage, security and licensing review are pending. |
 
-**Current limit**: one active job, source transfer up to 45,000,000 bytes, and 24-hour expiry for pending work. Offline media validation is configured for 600 seconds, 1280×720 or portrait equivalent and 60 fps. Treat these as local configuration ceilings. There is no measured production capacity.
+**Current limit**: one active job per customer, source transfer up to 512,000,000 bytes by default (`CP_MAX_BYTES`), and 24-hour expiry for pending work. Offline media validation is configured for 900 seconds, 1920×1080 and 60 fps by default (`CP_MAX_DURATION`, `CP_MAX_WIDTH`, `CP_MAX_HEIGHT`). Treat these as configuration ceilings. There is no measured production capacity.
 
-**Deployment**: none. Before a real private test, implement and verify live adapters, confirm the account's zero-charge safeguards, and obtain approval for the exact channel and asset. Studio remains the operational path for actual uploads and publication, and for unsupported settings such as cards, end screens and monetization.
+**Deployment**: the application side is ready for a single-host pilot. Before a real private test, finish the Google OAuth client, confirm the account's zero-charge safeguards, and obtain approval for the exact channel and asset. Studio remains the operational path for actual uploads and publication, and for unsupported settings such as cards, end screens and monetization.

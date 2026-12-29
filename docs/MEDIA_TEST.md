@@ -10,7 +10,7 @@ docker compose -p creatorpilot-media -f compose.yaml -f compose.media.yaml up --
 
 Open [the offline media dashboard](http://127.0.0.1:8001) and sign in with the same key. It should show **Offline media processing and simulated YouTube actions**. The existing mock dashboard can run separately on port 8000.
 
-Record three distinct H.264/AAC MP4s under 45 MB and at 720p or lower. Start with 30–45 seconds each. Record a clear, well-lit frame and leave a brief pause between ideas.
+Record three distinct H.264/AAC MP4s within the configured intake limits (512 MB, 900 seconds, 1920×1080 by default). Start with 30–45 seconds each. Record a clear, well-lit frame and leave a brief pause between ideas.
 
 You can first try the generated clips in `.creatorpilot-media-fixtures` if that folder is present. Synthetic voices are useful for exercising the pipeline. Use your own recordings to judge caption accuracy.
 
